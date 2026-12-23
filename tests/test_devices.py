@@ -224,12 +224,14 @@ async def test_sync_does_not_read_deprecated_config_entries(
 async def test_numeric_model_does_not_stop_the_sync(
     hass: HomeAssistant, manager: NotesVault, vault_dir: Path
 ) -> None:
-    """Some integrations register a number as the model, even with no name."""
+    """A stored device can have a number as its model, and no name."""
     entry = _entry(hass, "traeger")
-    device = dr.async_get(hass).async_get_or_create(
-        config_entry_id=entry.entry_id, identifiers={("traeger", "g")}, model=2104
+    reg = dr.async_get(hass)
+    device = reg.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={("traeger", "g")}
     )
-    assert device.model == 2104
+    # Registering makes it a string now, but the stored registry is loaded as it is.
+    reg.devices[device.id] = attr.evolve(device, model=2104)
     await manager.async_sync()
     note = parse_note((vault_dir / f"{DEVICES}/2104.md").read_text())
     assert note.frontmatter["name"] == "2104"
