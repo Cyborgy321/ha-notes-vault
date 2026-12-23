@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import attr
+import pytest
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import device_registry as dr
@@ -202,3 +203,36 @@ async def test_kept_note_on_skipped_device_is_writable(
     note = parse_note((vault_dir / f"{DEVICES}/Alarmo.md").read_text())
     assert note.body.strip() == "Arms when both are out.\n\nNo siren."
     assert note.frontmatter["ha_type"] == "device"
+
+
+async def test_sync_does_not_read_deprecated_config_entries(
+    hass: HomeAssistant,
+    manager: NotesVault,
+    vault_dir: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """2026.10 deprecates DeviceEntry.config_entries; the sync reads config_entry_id."""
+    entry = _entry(hass, "esphome")
+    dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={("esphome", "q")}, name="Plug"
+    )
+    await manager.async_sync()
+    assert (vault_dir / f"{DEVICES}/Plug.md").exists()
+    assert "DeviceEntry.config_entries" not in caplog.text
+
+
+async def test_numeric_model_does_not_stop_the_sync(
+    hass: HomeAssistant, manager: NotesVault, vault_dir: Path
+) -> None:
+    """A stored device can have a number as its model, and no name."""
+    entry = _entry(hass, "traeger")
+    reg = dr.async_get(hass)
+    device = reg.async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={("traeger", "g")}
+    )
+    # Registering makes it a string now, but the stored registry is loaded as it is.
+    reg.devices[device.id] = attr.evolve(device, model=2104)
+    await manager.async_sync()
+    note = parse_note((vault_dir / f"{DEVICES}/2104.md").read_text())
+    assert note.frontmatter["name"] == "2104"
+    assert note.frontmatter["model"] == "2104"

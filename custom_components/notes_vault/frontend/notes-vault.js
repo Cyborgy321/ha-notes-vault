@@ -1576,6 +1576,9 @@ const PANEL_STYLE = `
   .row .sub { color: var(--secondary-text-color); font-size: var(--ha-font-size-s, 12px); }
 `;
 
+/** The vault itself in a folder picker, which ignores an option with an empty value. */
+const TOP_LEVEL = "/";
+
 const parentOf = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
 const baseName = (path) => path.split("/").pop();
 
@@ -1847,7 +1850,7 @@ class NotesVaultPanel extends HTMLElement {
           select: {
             mode: "dropdown",
             custom_value: true,
-            options: ["", ...folders].map((x) => ({ value: x, label: x || "Top level" })),
+            options: [{ value: TOP_LEVEL, label: "Top level" }, ...folders.map((x) => ({ value: x, label: x }))],
           },
         },
       },
@@ -1871,6 +1874,7 @@ class NotesVaultPanel extends HTMLElement {
   }
 
   _openForm(form) {
+    form.data.folder ||= TOP_LEVEL;
     this._form = form;
     this._renderMain();
     this._renderNav();
@@ -1902,7 +1906,8 @@ class NotesVaultPanel extends HTMLElement {
     const name = (f.data.name || "").trim();
     if (!name) return;
     try {
-      await f.run({ ...f.data, name });
+      const folder = (f.data.folder || "").replace(/^\/+|\/+$/g, "");
+      await f.run({ ...f.data, name, folder });
     } catch (err) {
       f.error = err.message || String(err);
       this._renderMain();
