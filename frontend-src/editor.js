@@ -20,11 +20,12 @@ import {
 } from "@codemirror/lang-markdown";
 import {
   HighlightStyle,
+  Language,
   LanguageSupport,
   syntaxHighlighting,
   syntaxTree,
 } from "@codemirror/language";
-import { Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
+import { Compartment, EditorState, StateEffect } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -35,6 +36,16 @@ import {
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
 import { insertLink, toggleBold, toggleItalic } from "./commands.js";
+import {
+  PICTURES,
+  PictureWidget,
+  createPictures,
+  isPicture,
+  loadPicture,
+  pictureWidth,
+  solidPictures,
+} from "./images.js";
+import { redrawTables, tables } from "./table.js";
 import { createToolbar } from "./toolbar.js";
 
 const WIKILINK = /(!?)\[\[([^\]|#^\n]+)([#^][^\]|\n]*)?(?:\|([^\]\n]*))?\]\]/g;
@@ -181,7 +192,7 @@ const activeLines = (view) => {
   return lines;
 };
 
-const buildDecorations = (view, resolveLink) => {
+const buildDecorations = (view, resolveLink, imageUrl, solidPictures) => {
   const { state } = view;
   const doc = state.doc;
   const active = activeLines(view);
@@ -299,11 +310,18 @@ const buildDecorations = (view, resolveLink) => {
       const start = from + match.index;
       const end = start + match[0].length;
       if (code.some(([a, b]) => start < b && end > a)) continue;
-      if (isActive(start) || isActive(end)) {
+      const target = match[2].trim();
+      const picture = match[1] && isPicture(target) ? new PictureWidget(target, pictureWidth(match[4]), imageUrl) : null;
+      if (!(picture && solidPictures) && (isActive(start) || isActive(end))) {
         decorations.push(Decoration.mark({ class: "cm-np-wikisource" }).range(start, end));
+        // Still in view while the text behind it is edited.
+        if (picture) decorations.push(Decoration.widget({ widget: picture, side: 1 }).range(end));
         continue;
       }
-      const target = match[2].trim();
+      if (picture) {
+        decorations.push(Decoration.replace({ widget: picture }).range(start, end));
+        continue;
+      }
       const resolved = resolveLink?.(target) || null;
       const label = match[4] || resolved?.label || fileName(target);
       decorations.push(
@@ -318,11 +336,12 @@ const buildDecorations = (view, resolveLink) => {
   return Decoration.set(decorations, true);
 };
 
-const livePreview = (resolveLink) =>
+/** `solidPictures` keeps pictures drawn on the line being edited too. */
+const livePreview = (resolveLink, imageUrl, solidPictures = false) =>
   ViewPlugin.fromClass(
     class {
       constructor(view) {
-        this.decorations = buildDecorations(view, resolveLink);
+        this.decorations = buildDecorations(view, resolveLink, imageUrl, solidPictures);
       }
 
       update(update) {
@@ -334,24 +353,12 @@ const livePreview = (resolveLink) =>
           update.transactions.some((tr) => tr.effects.some((e) => e.is(refreshLinks))) ||
           syntaxTree(update.startState) !== syntaxTree(update.state)
         ) {
-          this.decorations = buildDecorations(update.view, resolveLink);
+          this.decorations = buildDecorations(update.view, resolveLink, imageUrl, solidPictures);
         }
       }
     },
     { decorations: (plugin) => plugin.decorations },
   );
-
-/** Markdown styling that holds whether or not the syntax is showing. */
-/** Whether the editor has focus, kept in the state so block decorations can see it. */
-const setFocus = StateEffect.define();
-const focusState = StateField.define({
-  create: () => false,
-  update(focused, tr) {
-    for (const effect of tr.effects) if (effect.is(setFocus)) return effect.value;
-    return focused;
-  },
-});
-const trackFocus = EditorView.focusChangeEffect.of((_state, focusing) => setFocus.of(focusing));
 
 const escapeHtml = (text) =>
   text.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -362,6 +369,7 @@ const emphasise = (html) =>
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/__([^_]+)__/g, "<strong>$1</strong>")
     .replace(/(^|[^*])\*([^*]+)\*/g, "$1<em>$2</em>")
+    .replace(/(^|\W)_([^_\s](?:[^_]*[^_\s])?)_(?!\w)/g, "$1<em>$2</em>")
     .replace(/~~([^~]+)~~/g, "<s>$1</s>");
 
 /**
@@ -373,10 +381,16 @@ const renderInline = (text, resolveLink) => {
   // Finished pieces are set aside, out of reach of the later patterns.
   const done = [];
   const keep = (html) => `\u0000${done.push(html) - 1}\u0000`;
-  const format = (raw) => emphasise(escapeHtml(raw));
+  const format = (raw) =>
+    emphasise(escapeHtml(raw.replace(/\\([!-/:-@[-`{-~])/g, (_m, char) => keep(escapeHtml(char)))));
   const raw = text
     .replaceAll("\u0000", "")
     .replace(/`([^`]+)`/g, (_m, inner) => keep(`<code>${escapeHtml(inner)}</code>`))
+    .replace(/!\[\[([^\]|]+)(?:\|([^\]]*))?\]\]/g, (match, target, label) => {
+      if (!isPicture(target.trim())) return match;
+      const width = pictureWidth(label);
+      return keep(`<img alt="Picture" data-picture="${escapeHtml(target.trim())}"${width ? ` width="${width}"` : ""}>`);
+    })
     .replace(/\[\[([^\]|#^]+)(?:[#^][^\]|]*)?(?:\|([^\]]*))?\]\]/g, (_m, target, label) => {
       const resolved = resolveLink?.(target.trim()) || null;
       const shown = format(label || resolved?.label || fileName(target));
@@ -394,140 +408,33 @@ const renderInline = (text, resolveLink) => {
       return keep(`<a class="cm-np-link" href="${escapeHtml(href)}"${external}>${format(label)}</a>`);
     });
   const restore = (html) => html.replace(/\u0000(\d+)\u0000/g, (_m, i) => restore(done[Number(i)]));
-  return restore(format(raw));
+  return restore(format(raw).replace(/\n/g, "<br>"));
 };
 
-/** The cells of one table row, without the outer pipes. Escaped pipes stay text. */
-const tableCells = (line) =>
-  line
-    .trim()
-    .replace(/^\|/, "")
-    .replace(/(?<!\\)\|$/, "")
-    .split(/(?<!\\)\|/)
-    .map((cell) => cell.trim().replace(/\\\|/g, "|"));
+/** Markdown for a table cell, which holds no blocks: `# 1` and `- x` are just text. */
+const cellLanguage = new Language(
+  markdownLanguage.data,
+  markdownLanguage.parser.configure({
+    remove: [
+      "LinkReference",
+      "IndentedCode",
+      "FencedCode",
+      "Blockquote",
+      "HorizontalRule",
+      "BulletList",
+      "OrderedList",
+      "ATXHeading",
+      "HTMLBlock",
+      "SetextHeading",
+      "Table",
+      "TaskList",
+    ],
+  }),
+  [],
+  "markdown-cell",
+);
 
-class TableWidget extends WidgetType {
-  constructor(source, from, resolveLink) {
-    super();
-    this.from = from;
-    this.html = renderTable(source, resolveLink);
-  }
-
-  // The rendered HTML, not the source: the same source renders differently once
-  // its links resolve.
-  eq(other) {
-    return other.html === this.html && other.from === this.from;
-  }
-
-  toDOM(view) {
-    const wrap = document.createElement("div");
-    wrap.className = "cm-np-table";
-    // Focusable, so selecting text in the table takes focus from the editor,
-    // which would otherwise put its own cursor back over the selection.
-    wrap.tabIndex = -1;
-    const edit = document.createElement("button");
-    edit.type = "button";
-    edit.className = "cm-np-table-edit";
-    edit.title = "Edit table";
-    edit.setAttribute("aria-label", "Edit table");
-    edit.innerHTML = '<ha-icon icon="mdi:table-edit"></ha-icon>';
-    edit.addEventListener("mousedown", (ev) => ev.preventDefault());
-    // The cursor goes into the table and its Markdown comes back.
-    edit.addEventListener("click", () => {
-      view.dispatch({ selection: { anchor: this.from }, scrollIntoView: true });
-      view.focus();
-    });
-    const scroll = document.createElement("div");
-    scroll.className = "cm-np-table-scroll";
-    scroll.innerHTML = this.html;
-    wrap.append(edit, scroll);
-    return wrap;
-  }
-
-  // Links go to the note element, the button handles itself, and the rest is
-  // the browser's to select and copy.
-  ignoreEvent() {
-    return true;
-  }
-}
-
-const renderTable = (source, resolveLink) => {
-  const [head = [], delimiter = [], ...body] = source.split("\n").map(tableCells);
-  const align = delimiter.map((cell) =>
-    /^:-+:$/.test(cell) ? "center" : /-:$/.test(cell) ? "right" : /^:/.test(cell) ? "left" : "",
-  );
-  const cell = (tag, text, i) =>
-    `<${tag}${align[i] ? ` style="text-align:${align[i]}"` : ""}>${renderInline(text ?? "", resolveLink)}</${tag}>`;
-  return `<table><thead><tr>${head.map((t, i) => cell("th", t, i)).join("")}</tr></thead><tbody>${body
-    .map((row) => `<tr>${head.map((_h, i) => cell("td", row[i], i)).join("")}</tr>`)
-    .join("")}</tbody></table>`;
-};
-
-/**
- * Tables render unless the cursor is in one. They span lines, which only a state
- * field may replace, so this sits beside the live-preview plugin rather than in it.
- */
-const tables = (resolveLink) => {
-  const build = (state) => {
-    const focused = state.field(focusState, false);
-    const decorations = [];
-    syntaxTree(state).iterate({
-      enter(node) {
-        if (node.name !== "Table") return undefined;
-        const from = state.doc.lineAt(node.from).from;
-        const to = state.doc.lineAt(node.to).to;
-        const editing = focused && state.selection.ranges.some((r) => r.to >= from && r.from <= to);
-        if (!editing) {
-          decorations.push(
-            Decoration.replace({
-              widget: new TableWidget(state.doc.sliceString(from, to), from, resolveLink),
-              block: true,
-            }).range(from, to),
-          );
-        }
-        return false;
-      },
-    });
-    return Decoration.set(decorations, true);
-  };
-  return StateField.define({
-    create: build,
-    update(decorations, tr) {
-      if (
-        tr.docChanged ||
-        tr.selection ||
-        tr.effects.some((e) => e.is(setFocus) || e.is(refreshLinks)) ||
-        syntaxTree(tr.startState) !== syntaxTree(tr.state)
-      ) {
-        return build(tr.state);
-      }
-      return decorations;
-    },
-    provide: (field) => EditorView.decorations.from(field),
-  });
-};
-
-/** Up and down step over a rendered table; step into it instead, to edit it. */
-const enterTable = (forward) => (view) => {
-  const range = view.state.selection.main;
-  if (!range.empty) return false;
-  const next = view.moveVertically(range, forward);
-  let target = null;
-  syntaxTree(view.state).iterate({
-    enter(node) {
-      if (node.name !== "Table") return undefined;
-      const from = view.state.doc.lineAt(node.from).from;
-      const last = view.state.doc.lineAt(node.to);
-      if (forward && range.head < from && next.head >= from) target ??= from;
-      if (!forward && range.head > last.to && next.head <= last.to) target = last.from;
-      return false;
-    },
-  });
-  if (target === null) return false;
-  view.dispatch({ selection: { anchor: target }, scrollIntoView: true, userEvent: "select" });
-  return true;
-};
-
+/** Markdown styling that holds whether or not the syntax is showing. */
 const highlight = HighlightStyle.define([
   { tag: tags.strong, fontWeight: "bold" },
   { tag: tags.emphasis, fontStyle: "italic" },
@@ -551,7 +458,7 @@ const theme = EditorView.theme({
     fontFamily: "var(--ha-font-family-body, inherit)",
     lineHeight: "1.6",
   },
-  ".cm-content": { padding: "0", caretColor: "var(--primary-color)" },
+  ".cm-content": { padding: "0", minWidth: "0", caretColor: "var(--primary-color)" },
   ".cm-line": { padding: "0" },
   ".cm-cursor": { borderLeftColor: "var(--primary-color)" },
   "&.cm-focused .cm-selectionBackground, .cm-selectionBackground, ::selection": {
@@ -596,6 +503,9 @@ const theme = EditorView.theme({
   ".cm-np-table": {
     display: "flex",
     flexDirection: "column",
+    // A wide table scrolls by itself, and doesn't stretch the note.
+    minWidth: "0",
+    contain: "inline-size",
     padding: "4px 0",
     outline: "none",
     userSelect: "text",
@@ -603,29 +513,27 @@ const theme = EditorView.theme({
     cursor: "text",
   },
   ".cm-np-table-scroll": { overflowX: "auto" },
-  ".cm-np-table-edit": {
-    alignSelf: "flex-end",
+  ".cm-np-table-bar": { display: "flex", gap: "2px", paddingTop: "4px", userSelect: "none" },
+  ".cm-np-table-bar[hidden]": { display: "none" },
+  ".cm-np-table-bar button": {
     display: "inline-flex",
     alignItems: "center",
     justifyContent: "center",
-    width: "28px",
-    height: "24px",
+    width: "32px",
+    height: "32px",
     padding: "0",
     border: "0",
-    borderRadius: "4px",
+    borderRadius: "6px",
     background: "transparent",
     color: "var(--secondary-text-color)",
     cursor: "pointer",
-    userSelect: "none",
-    "--mdc-icon-size": "18px",
+    "--mdc-icon-size": "20px",
   },
-  // With a mouse it shows on hover or focus; a finger always sees it.
-  "@media (hover: hover) and (pointer: fine)": {
-    ".cm-np-table-edit": { opacity: "0" },
-    ".cm-np-table:hover .cm-np-table-edit, .cm-np-table-edit:focus-visible": { opacity: "1" },
-  },
+  ".cm-np-table-bar button:hover": { background: "var(--secondary-background-color)" },
+  ".cm-np-table-bar button:disabled": { opacity: "0.4", cursor: "default" },
+  ".cm-np-table-bar button:focus-visible": { outline: "2px solid var(--primary-color)" },
   "@media (pointer: coarse)": {
-    ".cm-np-table-edit": { width: "42px", height: "40px" },
+    ".cm-np-table-bar button": { width: "42px", height: "42px" },
   },
   // The editor wraps lines anywhere, which would squeeze cells to a letter wide;
   // a table wraps at words and scrolls sideways when it doesn't fit.
@@ -641,6 +549,29 @@ const theme = EditorView.theme({
     padding: "4px 10px",
     textAlign: "left",
     verticalAlign: "top",
+    minWidth: "2.5em",
+    height: "1.6em",
+  },
+  ".cm-np-table .cm-np-editing": {
+    outline: "2px solid var(--primary-color)",
+    outlineOffset: "-2px",
+  },
+  ".cm-np-table .cm-editor": { fontSize: "inherit" },
+  ".cm-np-table .cm-scroller": { overflow: "visible", lineHeight: "inherit", fontFamily: "inherit" },
+  ".cm-np-table .cm-content": { whiteSpace: "pre-wrap", wordBreak: "normal", overflowWrap: "normal" },
+  ".cm-np-picture": { display: "inline-block", maxWidth: "100%", verticalAlign: "top" },
+  ".cm-np-picture img, .cm-np-table img": {
+    maxWidth: "100%",
+    height: "auto",
+    borderRadius: "4px",
+    verticalAlign: "top",
+  },
+  // A column would otherwise be squeezed to make a picture in it fit.
+  ".cm-np-table img": { maxWidth: "320px" },
+  ".cm-np-uploading, .cm-np-missing": {
+    color: "var(--secondary-text-color)",
+    fontStyle: "italic",
+    padding: "0 4px",
   },
   ".cm-np-table th": {
     fontWeight: "bold",
@@ -719,7 +650,9 @@ const wikilinkCompletion = (listNotes) => async (context) => {
  * `onChange(text)` fires on every edit. `root` is the shadow root the editor lives
  * in, which CodeMirror needs to put its styles where they apply. `mode` is
  * "formatted" or "markdown", and `onModeChange(mode)` fires when the user
- * switches, not when `setMode` is called.
+ * switches, not when `setMode` is called. `uploadImage(file)` stores a picture and
+ * resolves to its name, `imageUrl(name)` to its address, and `onError(message)`
+ * tells the user what went wrong with one.
  */
 export function createEditor({
   parent,
@@ -731,19 +664,65 @@ export function createEditor({
   hint,
   mode = "formatted",
   onModeChange,
+  uploadImage,
+  imageUrl,
+  onError,
 }) {
   const known = (value) => (value === "markdown" ? "markdown" : "formatted");
   let current = known(mode);
   let view;
+  /** The editor of the table cell being edited, if one is. */
+  let cell = null;
+
+  const pictures = createPictures({ upload: uploadImage, onError, getView: () => view });
+
+  /** What writing is like anywhere, the note and a table cell alike. */
+  const writing = (language) => [
+    closeBrackets(),
+    // The language alone: markdown() also bundles the HTML, CSS and JavaScript
+    // parsers for code embedded in notes, three times the size of the rest.
+    new LanguageSupport(language),
+    syntaxHighlighting(highlight),
+    autocompletion({ override: [wikilinkCompletion(listNotes)], icons: false }),
+    keymap.of([
+      // Ahead of the defaults, which have their own use for Mod-i.
+      { key: "Mod-b", run: toggleBold, preventDefault: true },
+      { key: "Mod-i", run: toggleItalic, preventDefault: true },
+      { key: "Mod-k", run: insertLink, preventDefault: true },
+    ]),
+    EditorView.lineWrapping,
+    theme,
+  ];
+
+  // Keeps the cursor from scrolling in under the sticky bar.
+  const scrollMargins = EditorView.scrollMargins.of(() => ({ top: toolbar.dom.offsetHeight }));
 
   const modes = {
     formatted: [
-      livePreview(resolveLink),
-      tables(resolveLink),
-      keymap.of([
-        { key: "ArrowDown", run: enterTable(true) },
-        { key: "ArrowUp", run: enterTable(false) },
-      ]),
+      livePreview(resolveLink, imageUrl),
+      tables({
+        renderInline: (text) => renderInline(text, resolveLink),
+        hydrate: (element, onResize) => {
+          for (const img of element.querySelectorAll("img[data-picture]")) {
+            loadPicture(img, img.dataset.picture, imageUrl, onResize);
+          }
+        },
+        cellExtensions: (addToCell) => [
+          scrollMargins,
+          writing(cellLanguage),
+          livePreview(resolveLink, imageUrl, true),
+          solidPictures,
+          pictures.cellExtension(addToCell),
+          keymap.of([...closeBracketsKeymap, ...defaultKeymap]),
+        ],
+        addFiles: pictures.add,
+        onCell: (active) => {
+          cell = active;
+          toolbar?.update((cell || view).state, !!cell);
+        },
+        // Whether a cell that went away took the cursor with it.
+        lostFocus: () => !root.activeElement || view.hasFocus,
+      }),
     ],
     markdown: EditorView.editorAttributes.of({ class: "cm-np-source" }),
   };
@@ -752,13 +731,38 @@ export function createEditor({
   const setMode = (value) => {
     if (known(value) === current) return;
     current = known(value);
+    const hadFocus = !!cell;
     view.dispatch({ effects: modeSlot.reconfigure(modes[current]) });
+    if (hadFocus) view.focus();
     toolbar.setMode(current);
     toolbar.update(view.state);
   };
+  /** Pick pictures from the device, for a phone or anyone who'd rather not drag. */
+  const pickPictures = () => {
+    const active = cell;
+    const table = active?.dom.closest(".cm-np-table")?.npTable;
+    const { head } = (active || view).state.selection.main;
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = PICTURES;
+    input.multiple = true;
+    input.hidden = true;
+    const pos = table ? table.cursor() : head;
+    input.addEventListener("change", () => {
+      if (table) table.addAt([...input.files], pos);
+      else pictures.add([...input.files], pos);
+      input.remove();
+    });
+    input.addEventListener("cancel", () => input.remove());
+    toolbar.dom.append(input);
+    input.click();
+  };
+
   const toolbar = createToolbar({
     parent,
-    getView: () => view,
+    getView: (id) => (cell && id !== "undo" && id !== "redo" ? cell : view),
+    refocus: () => (cell || view).focus(),
+    onPicture: uploadImage && pickPictures,
     onMode: (value) => {
       if (value === current) return;
       setMode(value);
@@ -773,20 +777,10 @@ export function createEditor({
       doc,
       extensions: [
         history(),
-        closeBrackets(),
-        // The language alone: markdown() also bundles the HTML, CSS and JavaScript
-        // parsers for code embedded in notes, three times the size of the rest.
-        new LanguageSupport(markdownLanguage),
-        syntaxHighlighting(highlight),
-        focusState,
-        trackFocus,
+        writing(markdownLanguage),
+        pictures.extension,
         modeSlot.of(modes[current]),
-        autocompletion({ override: [wikilinkCompletion(listNotes)], icons: false }),
         keymap.of([
-          // Ahead of the defaults, which have their own use for Mod-i.
-          { key: "Mod-b", run: toggleBold, preventDefault: true },
-          { key: "Mod-i", run: toggleItalic, preventDefault: true },
-          { key: "Mod-k", run: insertLink, preventDefault: true },
           // Enter continues a list or a quote, Backspace takes the marker away.
           { key: "Enter", run: insertNewlineContinueMarkup },
           { key: "Backspace", run: deleteMarkupBackward },
@@ -794,14 +788,11 @@ export function createEditor({
           ...defaultKeymap,
           ...historyKeymap,
         ]),
-        EditorView.lineWrapping,
-        // Keeps the cursor from scrolling in under the sticky bar.
-        EditorView.scrollMargins.of(() => ({ top: toolbar.dom.offsetHeight })),
+        scrollMargins,
         placeholder(hint || ""),
-        theme,
         EditorView.updateListener.of((update) => {
           if (update.docChanged) onChange?.(update.state.doc.toString());
-          if (update.docChanged || update.selectionSet) toolbar.update(update.state);
+          if (!cell && (update.docChanged || update.selectionSet)) toolbar.update(update.state);
         }),
       ],
     }),
@@ -809,8 +800,44 @@ export function createEditor({
   toolbar.setMode(current);
   toolbar.update(view.state);
 
+  /** On to the end of the note, on a line of its own if it ends in a table. */
+  const focusEnd = () => {
+    const end = view.state.doc.length;
+    const last = [...view.contentDOM.querySelectorAll(".cm-np-table")].map((dom) => dom.npTable).find((t) => t?.model.to === end);
+    if (last) {
+      last.leave(true);
+      return;
+    }
+    view.focus();
+    view.dispatch({ selection: { anchor: end } });
+  };
+
+  // A picture dropped beside the text goes to the end, rather than opening in place
+  // of Home Assistant, which is what a browser does with it otherwise.
+  const over = (ev) => ev.dataTransfer?.types.includes("Files") && ev.preventDefault();
+  const drop = (ev) => {
+    if (ev.defaultPrevented || !ev.dataTransfer?.files.length) return;
+    ev.preventDefault();
+    focusEnd();
+    pictures.add([...ev.dataTransfer.files], view.state.doc.length);
+  };
+  parent.addEventListener("dragover", over);
+  parent.addEventListener("drop", drop);
+
   return {
     view,
+    get hasFocus() {
+      return view.hasFocus || !!cell?.hasFocus;
+    },
+    /** Whether a table cell is being edited, which Escape leaves first. */
+    get inCell() {
+      return !!cell;
+    },
+    get uploading() {
+      return pictures.busy;
+    },
+    /** Resolves once pictures on their way are in the text. */
+    settled: () => pictures.settled(),
     getValue: () => view.state.doc.toString(),
     /** Replace the text, keeping the cursor where it was as far as possible. */
     setValue(text) {
@@ -821,10 +848,14 @@ export function createEditor({
       });
     },
     /** Re-render links, after their targets resolved differently. */
-    refreshLinks: () => view.dispatch({ effects: refreshLinks.of(null) }),
+    refreshLinks: () => view.dispatch({ effects: [refreshLinks.of(null), redrawTables.of(null)] }),
     setMode,
-    focus: () => view.focus(),
+    focus: () => (cell || view).focus(),
+    focusEnd,
     destroy() {
+      pictures.close();
+      parent.removeEventListener("dragover", over);
+      parent.removeEventListener("drop", drop);
       view.destroy();
       toolbar.destroy();
     },

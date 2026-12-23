@@ -80,8 +80,10 @@ Every note opens in a reading view. For administrators, **Edit** at the top star
 
 The editor has two modes, remembered per browser:
 
-- **Formatted:** a live preview with a toolbar, and Ctrl/Cmd+B, I and K. Tables can be selected and copied, and **Edit table** opens one for editing.
+- **Formatted:** a live preview with a toolbar, and Ctrl/Cmd+B, I and K. Tables stay drawn as tables: click a cell to edit it, move on with Tab and Enter, and add or remove rows and columns below the table.
 - **Markdown:** the plain source.
+
+**Pictures** can be pasted, dropped in, or picked with the toolbar, in the text or in a table cell. They're stored in the vault's hidden `.images/` folder and written as `![[name.png]]`; `![[name.png|300]]` sets a width. A picture no note has used for 5 days is deleted, and old versions in the trash don't count. Obsidian doesn't see hidden folders, so these pictures only show in Home Assistant.
 
 In the reading view you can copy code blocks and table cells. Administrators can also tick tasks, and follow a link to a missing note to create it.
 

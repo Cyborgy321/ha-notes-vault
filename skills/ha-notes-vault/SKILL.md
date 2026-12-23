@@ -93,6 +93,8 @@ If `notes_vault` actions don't exist, the integration isn't installed or isn't l
 
 Link with wikilinks, the way the user does. Bare names resolve: `[[light.kitchen_ceiling]]` for an entity, `[[Heat pump]]` for a device or area by name, `[[Yearly maintenance]]` for any other note. The `link` field from `get_note` and `search` is always safe to use. A link to an entity opens its more-info dialog in Home Assistant; to a device or area, its page. Links are how backlinks and the Obsidian graph connect things, so link the devices, areas and notes you mention.
 
+`![[pump-1a2b3c4d5e.png]]` is a picture the user added in Home Assistant. Keep it when you rewrite a note: a picture no note uses is deleted after 5 days.
+
 ## The vault layout
 
 ```

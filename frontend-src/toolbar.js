@@ -23,9 +23,13 @@ const BUTTONS = [
   ["codeblock", "Code block", "code-braces-box", commands.toggleCodeBlock],
   ["link", "Link", "link-variant", commands.insertLink, "K"],
   ["note", "Link a note", "file-link-outline", commands.insertNoteLink],
+  ["picture", "Picture", "image-plus"],
   ["table", "Table", "table-plus", commands.insertTable],
   ["divider", "Divider", "minus", commands.insertDivider],
 ];
+
+/** Blocks, which a table cell can't hold. */
+const NOT_IN_CELL = new Set(["heading", "bullet", "ordered", "task", "quote", "codeblock", "table", "divider"]);
 
 const MODES = [
   ["formatted", "Formatted"],
@@ -54,7 +58,8 @@ const CSS = `
     display: inline-flex; align-items: center; justify-content: center;
     width: 32px; height: 32px; padding: 0; border-radius: 6px; --mdc-icon-size: 20px;
   }
-  .cm-np-tools button:hover { background: var(--secondary-background-color); }
+  .cm-np-tools button:disabled { opacity: 0.35; cursor: default; }
+  .cm-np-tools button:not(:disabled):hover { background: var(--secondary-background-color); }
   .cm-np-tools button[aria-pressed="true"] {
     color: var(--primary-color);
     background: rgba(var(--rgb-primary-color, 3, 169, 244), 0.16);
@@ -83,10 +88,11 @@ const button = (label, title) => {
 };
 
 /**
- * Builds the bar into `parent`. `getView()` is the editor the buttons act on and
- * `onMode(mode)` fires when the switch is used.
+ * Builds the bar into `parent`. `getView(id)` is the editor a button acts on and
+ * `refocus()` returns to it. `onPicture()` picks a picture to add, and without it
+ * there's no button for that. `onMode(mode)` fires when the switch is used.
  */
-export function createToolbar({ parent, getView, onMode }) {
+export function createToolbar({ parent, getView, refocus, onPicture, onMode }) {
   const mac = /Mac|iPhone|iPad/.test(navigator.platform);
   const bar = document.createElement("div");
   bar.className = "cm-np-bar";
@@ -105,16 +111,19 @@ export function createToolbar({ parent, getView, onMode }) {
   // Only the mouse event: touch scrolling of the row is left alone.
   bar.addEventListener("mousedown", (ev) => ev.preventDefault());
 
-  const buttons = BUTTONS.map(([id, label, icon, command, key, toggle], i) => {
+  const buttons = BUTTONS.filter(([id]) => id !== "picture" || onPicture).map(([id, label, icon, command, key, toggle], i) => {
     const el = button(label, key ? `${label} (${mac ? "Cmd" : "Ctrl"}+${key})` : label);
     el.dataset.format = id;
     el.tabIndex = i ? -1 : 0;
     if (toggle) el.setAttribute("aria-pressed", "false");
     el.innerHTML = `<ha-icon icon="mdi:${icon}"></ha-icon>`;
     el.addEventListener("click", () => {
-      const view = getView();
-      command(view);
-      view.focus();
+      if (id === "picture") {
+        onPicture();
+        return;
+      }
+      command(getView(id));
+      refocus();
     });
     tools.append(el);
     return el;
@@ -157,11 +166,12 @@ export function createToolbar({ parent, getView, onMode }) {
       for (const el of switches) el.setAttribute("aria-pressed", String(el.dataset.mode === mode));
     },
     /** Light up the buttons that apply where the cursor is. */
-    update(state) {
+    update(state, inCell = false) {
       if (tools.hidden) return;
       const on = commands.activeFormats(state);
       for (const el of buttons) {
         const id = el.dataset.format;
+        el.disabled = inCell && NOT_IN_CELL.has(id);
         if (el.hasAttribute("aria-pressed")) el.setAttribute("aria-pressed", String(!!on[id]));
         if (id === "heading") {
           const icon = on.heading && on.heading <= 3 ? `format-header-${on.heading}` : "format-header-pound";

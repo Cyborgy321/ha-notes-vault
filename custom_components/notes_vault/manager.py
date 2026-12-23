@@ -14,6 +14,7 @@ import logging
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import PurePosixPath
 from typing import Any
@@ -42,6 +43,7 @@ from homeassistant.helpers.entity_platform import (
     DATA_ENTITY_PLATFORM,
     async_get_platforms,
 )
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.network import NoURLAvailableError, get_url
 from homeassistant.helpers.storage import Store
 from homeassistant.loader import Integration, async_get_integrations
@@ -74,6 +76,8 @@ from .const import (
     DOMAIN,
     DOMAIN_FOLDERS,
     EVENT_NOTE_UPDATED,
+    IMAGE_CHECK_INTERVAL,
+    IMAGE_DAYS,
     KIND_AREA,
     KIND_DEVICE,
     KIND_ENTITY,
@@ -432,6 +436,9 @@ class NotesVault:
         self._store: Store[dict[str, dict[str, str]]] = Store(
             hass, 1, f"{DOMAIN}.prefill"
         )
+        #: When each picture was first seen without a note using it. Kept across
+        #: restarts, or a Home Assistant restarted often would never clean up.
+        self._images_store: Store[dict[str, float]] = Store(hass, 1, f"{DOMAIN}.images")
         self.lock = asyncio.Lock()
         self._unsubs: list[Callable[[], None]] = []
         self._debouncer: Debouncer | None = None
@@ -504,6 +511,15 @@ class NotesVault:
             )
         )
         await self.async_sync()
+        await self.async_prune_images()
+        self._unsubs.append(
+            async_track_time_interval(
+                self.hass,
+                self.async_prune_images,
+                timedelta(seconds=IMAGE_CHECK_INTERVAL),
+                cancel_on_shutdown=True,
+            )
+        )
 
     async def async_stop(self) -> None:
         """Stop following changes."""
@@ -1625,6 +1641,34 @@ class NotesVault:
             await self.hass.async_add_executor_job(self.index_file, path)
         self.file_changed(path, source)
         return await self.async_get_file(path)
+
+    async def async_add_image(self, data: bytes, name: str) -> str | None:
+        """Store a picture and return its name, or None if it isn't one."""
+        async with self.lock:
+            stored = await self.hass.async_add_executor_job(
+                self.vault.add_image, data, name
+            )
+            # Added again after its note let go of it: its days start over, or it
+            # could be deleted before the note using it now is saved.
+            unused = await self._images_store.async_load() or {}
+            if stored and unused.pop(stored, None) is not None:
+                await self._images_store.async_save(unused)
+        return stored
+
+    async def async_prune_images(self, _now: datetime | None = None) -> None:
+        """Delete the pictures no note has used for a while."""
+        async with self.lock:
+            before = await self._images_store.async_load() or {}
+            try:
+                after = await self.hass.async_add_executor_job(
+                    self.vault.prune_images, before, IMAGE_DAYS * 86400
+                )
+            except (OSError, VaultError):
+                # Better a picture too many than one a note still shows.
+                _LOGGER.warning("Could not check for unused pictures", exc_info=True)
+                return
+            if after != before:
+                await self._images_store.async_save(after)
 
     async def async_tree(self) -> dict[str, Any]:
         """List every note and folder in the vault.

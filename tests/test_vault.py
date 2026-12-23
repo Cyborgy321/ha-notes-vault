@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -10,9 +11,11 @@ from unittest.mock import patch
 import pytest
 
 from custom_components.notes_vault.vault import (
+    IMAGE_FOLDER,
     ConflictError,
     InvalidPathError,
     Vault,
+    is_image_name,
     parse_note,
     plain_text,
     render_note,
@@ -179,3 +182,95 @@ def test_listing_skips_files_that_vanish(tmp_path: Path) -> None:
 
     with patch("custom_components.notes_vault.vault.os.scandir", scandir):
         assert [e.path for e in vault.list_dir()] == ["note.md"]
+
+
+PNG = b"\x89PNG\r\n\x1a\n"
+
+
+@pytest.mark.parametrize(
+    ("data", "suffix"),
+    [
+        (PNG, "png"),
+        (b"\xff\xd8\xff\xe0", "jpg"),
+        (b"GIF89a", "gif"),
+        (b"RIFF0000WEBPVP8 ", "webp"),
+        (b"\x00\x00\x00\x1cftypavif", "avif"),
+        (b"<svg/>", None),
+        (b"", None),
+    ],
+)
+def test_add_image_goes_by_content(
+    vault: Vault, data: bytes, suffix: str | None
+) -> None:
+    """The format comes from the bytes, not from what the file was called."""
+    name = vault.add_image(data, "Fuse box (1).exe")
+    if suffix is None:
+        assert name is None
+        assert not vault.exists(IMAGE_FOLDER)
+    else:
+        assert name.startswith("fuse-box-1-")
+        assert name.endswith(f".{suffix}")
+        assert vault.image_file(name).read_bytes() == data
+        assert vault.add_image(data, "Fuse box (1)") == name
+
+
+@pytest.mark.parametrize("name", ["", "日本.png", "../../x.png", "---.png", "a" * 300])
+def test_image_names_are_safe(vault: Vault, name: str) -> None:
+    """Whatever a file was called, the stored name is one the cleanup recognises."""
+    stored = vault.add_image(PNG, name)
+    assert is_image_name(stored)
+    assert len(stored) < 60
+
+
+def test_prune_images(vault: Vault) -> None:
+    """Pictures count as used from anywhere but the trash, and get their days."""
+    used, loose, trashed = (
+        vault.add_image(PNG + bytes([n]), f"{n}.png") for n in range(3)
+    )
+    vault.write_bytes(f"{IMAGE_FOLDER}/mine.png", PNG)
+    for name in (used, loose, trashed):
+        os.utime(vault.image_file(name), (500, 500))
+    vault.write_text("Deep/Note.md", f"| a |\n|---|\n| ![[{used}\\|300]] |")
+    vault.write_text("Old.md", f"![[{trashed}]]")
+    vault.trash("Old.md")
+
+    unused = vault.prune_images({}, 100, now=1000)
+    assert unused == {loose: 1000, trashed: 1000}
+    # Used again: its days start over the next time.
+    vault.write_text("New.md", f"![[{loose}]]")
+    unused = vault.prune_images(unused, 100, now=1099)
+    assert unused == {trashed: 1000}
+    vault.delete("New.md")
+    unused = vault.prune_images(unused, 100, now=1100)
+    assert unused == {loose: 1100}
+    left = {e.path.rsplit("/", 1)[-1] for e in vault.list_dir(IMAGE_FOLDER)}
+    assert left == {used, loose, "mine.png"}
+
+
+def test_prune_images_with_a_wrong_clock(vault: Vault) -> None:
+    """A clock that's behind, then right again, doesn't use up a picture's days."""
+    name = vault.add_image(PNG, "x.png")
+    os.utime(vault.image_file(name), (5000, 5000))
+    assert vault.prune_images({}, 100, now=10) == {}
+    assert vault.prune_images({name: 6000}, 100, now=10) == {name: 6000}
+    assert vault.prune_images({name: 6000}, 100, now=6050) == {name: 6000}
+    # Seen by a clock that was ahead: counted from now.
+    assert vault.prune_images({name: 9999}, 100, now=6050) == {name: 6050}
+
+
+def test_prune_images_is_quick_on_long_runs(vault: Vault) -> None:
+    """A pasted dump must not hold everything up."""
+    vault.add_image(PNG, "x.png")
+    vault.write_text("Dump.md", "-" * 200_000 + "a" * 200_000)
+    started = time.perf_counter()
+    vault.prune_images({}, 100)
+    assert time.perf_counter() - started < 5
+
+
+def test_prune_images_keeps_all_when_a_note_is_unreadable(vault: Vault) -> None:
+    """A failed read must not look like a note without pictures."""
+    name = vault.add_image(PNG, "x.png")
+    vault.write_text("Note.md", f"![[{name}]]")
+    with patch.object(Vault, "read_text", side_effect=OSError), pytest.raises(OSError):
+        vault.prune_images({name: 0}, 1, now=1000)
+    assert vault.image_file(name).exists()

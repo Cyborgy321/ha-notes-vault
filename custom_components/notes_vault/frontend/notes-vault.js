@@ -90,6 +90,48 @@ const haHref = (ha) => {
   return null;
 };
 
+/* -- Pictures ---------------------------------------------------------------------- */
+
+const IMAGE_URL = "/api/notes_vault/images";
+/** The names pictures are stored under. Any other embed is one of Obsidian's own. */
+const PICTURE = /^[a-z0-9-]+-[0-9a-f]{10}\.(?:png|jpg|gif|webp|avif)$/;
+/** Addresses are signed for a day, and asked for again well before that is up. */
+const SIGNED_S = 86400;
+const SIGNED_KEEP_MS = 12 * 3600 * 1000;
+
+/** Signed addresses by picture: a browser sends no login along for an image. */
+const pictureUrls = new Map();
+
+const knownPicture = (name) => {
+  const known = pictureUrls.get(name);
+  return known?.url && Date.now() - known.at < SIGNED_KEEP_MS ? known.url : null;
+};
+
+const pictureUrl = (hass, name) => {
+  const known = pictureUrls.get(name);
+  if (known && Date.now() - known.at < SIGNED_KEEP_MS) return known.promise;
+  const entry = { at: Date.now(), url: null };
+  entry.promise = hass
+    .callWS({ type: "auth/sign_path", path: `${IMAGE_URL}/${name}`, expires: SIGNED_S })
+    .then(({ path }) => (entry.url = hass.hassUrl ? hass.hassUrl(path) : path))
+    .catch((err) => {
+      pictureUrls.delete(name);
+      throw err;
+    });
+  pictureUrls.set(name, entry);
+  return entry.promise;
+};
+
+const uploadPicture = async (hass, file) => {
+  const response = await hass.fetchWithAuth(`${IMAGE_URL}?name=${encodeURIComponent(file.name || "")}`, {
+    method: "POST",
+    body: file,
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(result.message || "The picture could not be added.");
+  return result.name;
+};
+
 /* -- Markdown source scanning ------------------------------------------------------ */
 
 /**
@@ -195,12 +237,21 @@ const mdHref = (href) => href.replace(/\(/g, "%28").replace(/\)/g, "%29");
  * device or area. In the panel every link opens its note; elsewhere links go to the
  * entity's dialog or the device or area page, and other notes open in the panel.
  */
-const renderWikilinks = (text, links, { inPanel, canBrowse, notePaths, missing }) => {
+const renderWikilinks = (text, links, { inPanel, canBrowse, notePaths, missing, pictures }) => {
   const code = codeRanges(text);
   return text.replace(WIKILINK, (match, bang, rawTarget, label, at) => {
     if (text[at - 1] === "\\" || code.some(([from, to]) => at >= from && at < to)) return match;
     const target = rawTarget.trim();
     if (!target) return match;
+    if (bang && PICTURE.test(target)) {
+      const url = knownPicture(target);
+      if (!url) {
+        pictures?.add(target);
+        return "*Loading picture…*";
+      }
+      const width = /^\d{1,4}(?=x\d+$|$)/.exec(label || "")?.[0];
+      return `<img src="${escapeHtml(url)}" alt="Picture"${width ? ` width="${width}"` : ""}>`;
+    }
     if (bang) {
       // An Obsidian Base only renders in Obsidian: say what's there instead.
       const base = /^(.*?)\.base(?:#(.+))?$/.exec(match.slice(3, -2).split(/\\?\|/)[0].trim());
@@ -372,6 +423,16 @@ const copyButton = (label, getText, announce) => {
  */
 const decorateMarkdown = (root, { source, missing, onTick, announce }) => {
   const content = root.querySelector("ha-markdown-element");
+  for (const img of root.querySelectorAll(`img[src*="${IMAGE_URL}/"]:not([data-np])`)) {
+    img.dataset.np = "";
+    const missing = () => {
+      const note = document.createElement("em");
+      note.textContent = "Picture not found";
+      img.replaceWith(note);
+    };
+    if (img.complete && !img.naturalWidth) missing();
+    else img.addEventListener("error", missing);
+  }
   if (!content) return;
   if (!root.querySelector("style.nv-style")) {
     const style = document.createElement("style");
@@ -509,7 +570,8 @@ class NotesVaultNote extends HTMLElement {
           else this._save();
         } else if (ev.key === "Escape") {
           // The completion list closes first, and the panel has nothing to cancel.
-          if (this._autosaves || this.shadowRoot.querySelector(".cm-tooltip-autocomplete")) return;
+          // A table cell is left before the editor is.
+          if (this._editor?.inCell || this._autosaves || this.shadowRoot.querySelector(".cm-tooltip-autocomplete")) return;
           // Close the editor, not the dialog around it.
           ev.preventDefault();
           ev.stopPropagation();
@@ -564,6 +626,29 @@ class NotesVaultNote extends HTMLElement {
     const session = this._state.session;
     this._starting = null;
     clearTimeout(this._timer);
+    const editor = this._editor;
+    if (session && editor?.uploading) {
+      // Pictures still on their way go into the note first. The editor lives on
+      // for that, out of sight.
+      this._editor = null;
+      this._editorHost = null;
+      this._state = { ...this._state, session: undefined };
+      const inPanel = this._variant === "panel";
+      pendingSaves += 1;
+      const finish = async () => {
+        try {
+          await editor.settled();
+          session.draft = editor.getValue();
+          editor.destroy();
+          if (session.saving) await session.saving;
+          if (!inPanel || !(await this._flush(session))) keepDraft(session);
+        } finally {
+          pendingSaves -= 1;
+        }
+      };
+      track(session.targetKey, finish());
+      return;
+    }
     this._destroyEditor();
     if (!session) return;
     this._state = { ...this._state, session: undefined };
@@ -672,7 +757,7 @@ class NotesVaultNote extends HTMLElement {
   /** Take a change made outside the UI into an editor with nothing unsaved. */
   async _follow() {
     const session = this._state.session;
-    const idle = () => session === this._state.session && !session.saving && !dirty(session);
+    const idle = () => session === this._state.session && !session.saving && !dirty(session) && !this._editor?.uploading;
     if (!this._autosaves || !idle() || this._state.finishing) return;
     let result;
     try {
@@ -754,6 +839,10 @@ class NotesVaultNote extends HTMLElement {
   async _save() {
     const session = this._state.session;
     if (!session || session.saving) return;
+    if (this._editor?.uploading) {
+      await this._editor.settled();
+      if (session !== this._state.session || session.saving) return;
+    }
     this._state.saving = true;
     session.error = undefined;
     this._render();
@@ -784,6 +873,7 @@ class NotesVaultNote extends HTMLElement {
     try {
       // Again if more was typed while the note was being read back.
       do {
+        await this._editor?.settled();
         if (!(await this._flush(session))) break;
         result = await this.hass.callWS({ type: "notes_vault/get", ...session.target });
       } while (this._state === state && state.session === session && dirty(session));
@@ -976,9 +1066,7 @@ class NotesVaultNote extends HTMLElement {
       host.addEventListener("mousedown", (ev) => {
         if (ev.target !== host || !this._editor) return;
         ev.preventDefault();
-        const { view } = this._editor;
-        view.focus();
-        view.dispatch({ selection: { anchor: view.state.doc.length } });
+        this._editor.focusEnd();
       });
       // Home Assistant's keyboard shortcuts ("e" for the entity search, "c" for
       // commands) only stand down for inputs and textareas, and can't see the
@@ -995,10 +1083,14 @@ class NotesVaultNote extends HTMLElement {
             doc: this._state.session?.draft ?? "",
             resolveLink: (target) => this._resolveLink(target),
             listNotes: () => this._noteOptions(),
-            onChange: (text) => this._changed(text),
+            // An editor kept for its uploads no longer speaks for this element.
+            onChange: (text) => host === this._editorHost && this._changed(text),
             hint: "Start writing. Type [[ to link a note, an entity, a device or an area.",
             mode: readMode(),
             onModeChange: saveMode,
+            uploadImage: this.hass.fetchWithAuth ? (file) => uploadPicture(this.hass, file) : undefined,
+            imageUrl: (name) => pictureUrl(this.hass, name),
+            onError: toast,
           });
           if (this._focusOnMount) this._editor.focus();
           this._focusOnMount = false;
@@ -1124,7 +1216,7 @@ class NotesVaultNote extends HTMLElement {
       body = result.template?.body ?? "";
     }
     // Typed into while the template was fetched: leave the text alone.
-    if (this._state !== state || state.session !== session || dirty(session)) return;
+    if (this._state !== state || state.session !== session || dirty(session) || this._editor?.uploading) return;
     state.templateName = name;
     // Another template is still an untouched note, not something to save.
     session.draft = session.base = body;
@@ -1331,7 +1423,7 @@ class NotesVaultNote extends HTMLElement {
 
   _render() {
     const s = this._state;
-    const hadFocus = this._editor?.view.hasFocus;
+    const hadFocus = this._editor?.hasFocus;
     this._clampObserver?.disconnect();
     this._mdObserver?.disconnect();
     if (s.unavailable) {
@@ -1485,9 +1577,15 @@ class NotesVaultNote extends HTMLElement {
     // Read each time: ticking a task changes the note without redrawing.
     const source = () => s.note || (inPanel ? s.template?.body : "") || "";
     const missing = new Set();
+    const pictures = new Set();
     const content = () =>
-      renderWikilinks(source(), s.links, { inPanel, canBrowse: s.canEdit, notePaths: s.canEdit ? this._notePaths : null, missing });
+      renderWikilinks(source(), s.links, { inPanel, canBrowse: s.canEdit, notePaths: s.canEdit ? this._notePaths : null, missing, pictures });
     md.content = content();
+    if (pictures.size) {
+      Promise.allSettled([...pictures].map((name) => pictureUrl(this.hass, name))).then(() => {
+        if (md.isConnected) md.content = content();
+      });
+    }
     // The note list tells a missing note from one the server didn't resolve.
     if (s.canEdit && source().includes("[[")) {
       this._noteOptions().then(() => {

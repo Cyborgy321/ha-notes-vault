@@ -93,3 +93,10 @@ SYNC_DEBOUNCE: Final = 5.0
 
 #: Days a deleted note, or a replaced version of one, stays in the vault's trash.
 TRASH_DAYS: Final = 30
+
+#: Where the UI uploads pictures to and shows them from.
+IMAGE_URL: Final = "/api/notes_vault/images"
+#: Days a picture no note uses is kept, in case it's put back.
+IMAGE_DAYS: Final = 5
+#: Seconds between looks for pictures no note uses.
+IMAGE_CHECK_INTERVAL: Final = 6 * 3600

@@ -6,6 +6,7 @@ integration calls them through the executor.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -29,6 +30,23 @@ MARKDOWN_SUFFIX = ".md"
 #: Where deleted notes and replaced versions go. The same folder Obsidian moves
 #: deleted notes to, and hidden, so nothing else in the vault sees it.
 TRASH_FOLDER = ".trash"
+
+#: Pictures pasted or dropped into notes. Hidden, so they stay out of the note tree.
+IMAGE_FOLDER = ".images"
+#: The formats every browser shows, by suffix. No SVG: it can carry scripts.
+IMAGE_TYPES = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "gif": "image/gif",
+    "webp": "image/webp",
+    "avif": "image/avif",
+}
+#: A name `add_image` gives out. Anything else in the folder was put there by hand and
+#: is neither served nor cleaned up.
+# Bounded, or looking for one in a long unbroken run of letters takes forever.
+_IMAGE_NAME = re.compile(
+    rf"[a-z0-9-]{{1,40}}-[0-9a-f]{{10}}\.(?:{'|'.join(IMAGE_TYPES)})"
+)
 
 
 class VaultError(Exception):
@@ -77,6 +95,26 @@ def safe_name(name: str) -> str:
     cleaned = _UNSAFE_NAME.sub(" ", str(name))
     cleaned = re.sub(r"\s+", " ", cleaned).strip().strip(".")
     return cleaned or "Unnamed"
+
+
+def is_image_name(name: str) -> bool:
+    """Return whether this is the name of a picture `add_image` stored."""
+    return _IMAGE_NAME.fullmatch(name) is not None
+
+
+def image_suffix(data: bytes) -> str | None:
+    """Tell a picture's format from its first bytes, whatever the file was called."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data[4:12] in (b"ftypavif", b"ftypavis"):
+        return "avif"
+    return None
 
 
 def parse_note(text: str) -> Note:
@@ -466,6 +504,73 @@ class Vault:
             results.append((path_hits, {"path": path, "snippet": snippet}))
         results.sort(key=lambda r: (-r[0], r[1]["path"]))
         return [r for _, r in results[:limit]]
+
+    # -- Pictures ------------------------------------------------------------------
+
+    def add_image(self, data: bytes, name: str = "") -> str | None:
+        """Store a picture and return its name, or None if it isn't one.
+
+        The name carries a hash of the content: the same picture is stored once, and
+        a name in a note can be found by looking for it as plain text.
+        """
+        suffix = image_suffix(data)
+        if suffix is None:
+            return None
+        slug = re.sub(r"[^a-z0-9]+", "-", PurePosixPath(name).stem.lower())
+        slug = slug.strip("-")[:40].strip("-") or "image"
+        digest = hashlib.sha256(data).hexdigest()[:10]
+        stored = f"{slug}-{digest}.{suffix}"
+        path = f"{IMAGE_FOLDER}/{stored}"
+        if not self.exists(path):
+            self.write_bytes(path, data)
+        return stored
+
+    def image_file(self, name: str) -> Path:
+        """Return where a stored picture is."""
+        full = self.resolve(f"{IMAGE_FOLDER}/{name}")
+        if not full.is_file():
+            raise NotFoundError(name)
+        return full
+
+    def prune_images(
+        self, unused: dict[str, float], max_age: float, now: float | None = None
+    ) -> dict[str, float]:
+        """Delete pictures no note has used for `max_age` seconds.
+
+        `unused` is when each was first seen unused, as the last call returned it.
+        Notes in the trash don't count. A note that can't be read raises, rather than
+        passing for one without pictures.
+        """
+        if not self.resolve(IMAGE_FOLDER).is_dir():
+            return {}
+        now = time.time() if now is None else now
+        pictures = {
+            name: entry.mtime
+            for entry in self.list_dir(IMAGE_FOLDER)
+            if not entry.is_dir
+            and is_image_name(name := PurePosixPath(entry.path).name)
+        }
+        if not pictures:
+            return {}
+        names = set(pictures)
+        for path in self.iter_markdown():
+            names.difference_update(_IMAGE_NAME.findall(self.read_text(path)))
+        kept: dict[str, float] = {}
+        for name in names:
+            since = unused.get(name)
+            if now < pictures[name]:
+                # The clock is behind, as on a Raspberry Pi that just started. Its
+                # time would make the picture look unused for years once it's right.
+                if since is not None:
+                    kept[name] = since
+                continue
+            # A clock that was ahead must not keep a picture around for good.
+            since = now if since is None else min(since, now)
+            if now - since >= max_age:
+                self.image_file(name).unlink()
+            else:
+                kept[name] = since
+        return kept
 
     def rewrite_links(self, renames: dict[str, str]) -> list[str]:
         """Point wikilinks at renamed notes. Keys and values are paths without suffix.
