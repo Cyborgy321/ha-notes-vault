@@ -16,7 +16,6 @@
 </p>
 
 <p align="center">
-  <img src="https://github.com/FezVrasta/ha-notes-vault/actions/workflows/ci.yml/badge.svg" alt="CI">
   <img src="https://img.shields.io/badge/HACS-custom-41BDF5.svg" alt="HACS custom repository">
   <img src="https://img.shields.io/badge/Home%20Assistant-2026.8%2B-41BDF5" alt="Home Assistant 2026.8+">
   <img src="https://img.shields.io/badge/status-beta-yellow" alt="Status: beta">
