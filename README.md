@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://my.home-assistant.io/redirect/hacs_repository/?owner=FezVrasta&repository=ha-notes-vault&category=integration">
+  <a href="https://my.home-assistant.io/redirect/hacs_repository/?owner=Cyborgy321&repository=ha-notes-vault&category=integration">
     <img src="https://my.home-assistant.io/badges/hacs_repository.svg" alt="Open this repository in HACS">
   </a>
 </p>
@@ -98,16 +98,16 @@ They don't take notes unless they're told to, so the repository ships a skill th
 **Claude Code:**
 
 ```bash
-claude plugin marketplace add FezVrasta/ha-notes-vault
+claude plugin marketplace add Cyborgy321/ha-notes-vault
 claude plugin install ha-notes-vault@ha-notes-vault
 ```
 
-**Claude.ai and Claude Desktop:** download [`ha-notes-vault-skill.zip`](https://github.com/FezVrasta/ha-notes-vault/releases/latest/download/ha-notes-vault-skill.zip) and upload it in **Settings → Capabilities → Skills**.
+**Claude.ai and Claude Desktop:** download [`ha-notes-vault-skill.zip`](https://github.com/Cyborgy321/ha-notes-vault/releases/latest/download/ha-notes-vault-skill.zip) and upload it in **Settings → Capabilities → Skills**.
 
 **Cursor, Codex, OpenCode, Gemini CLI and other agents that read skills:**
 
 ```bash
-npx skills add FezVrasta/ha-notes-vault
+npx skills add Cyborgy321/ha-notes-vault
 ```
 
 The assistant needs a Home Assistant MCP server that can call actions with response data. These are the actions:
