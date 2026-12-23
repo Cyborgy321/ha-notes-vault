@@ -6,7 +6,7 @@
  * mode need to know nothing about it.
  */
 
-import { redo, undo } from "@codemirror/commands";
+import { isolateHistory, redo, undo } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
 import { Annotation, EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType, keymap } from "@codemirror/view";
@@ -85,7 +85,7 @@ const parseTable = (source, from) => {
 const rowSource = (prefix, sources) => `${prefix}| ${sources.join(" | ")} |`;
 
 /** The smallest change that turns `before`, which starts at `from`, into `after`. */
-const difference = (from, before, after) => {
+export const difference = (from, before, after) => {
   let start = 0;
   while (start < before.length && start < after.length && before[start] === after[start]) start++;
   let end = 0;
@@ -138,7 +138,12 @@ class DrawnTable {
     this.status.setAttribute("role", "status");
     this.adding = 0;
     this.dom.append(this.scroll, this.status, this.bar);
-    this.dom.addEventListener("pointerdown", (ev) => (this.press = [ev.clientX, ev.clientY]));
+    this.dom.addEventListener("pointerdown", (ev) => {
+      this.press = [ev.clientX, ev.clientY];
+      if (ev.target.matches("img[data-picture]")) this.options.pressPicture(ev, ev.target);
+    });
+    // Or the press would start selecting text, and the drag with it.
+    this.dom.addEventListener("mousedown", (ev) => ev.target.matches("img[data-picture]") && ev.preventDefault());
     this.dom.addEventListener("click", (ev) => this.click(ev));
     this.dom.addEventListener("focusout", () => setTimeout(() => this.checkFocus()));
     this.dom.addEventListener("dragover", (ev) => {
@@ -239,7 +244,9 @@ class DrawnTable {
             this.options.cellExtensions((files, offset) => this.addFiles(files, offset)),
             EditorView.contentAttributes.of({ "aria-label": `Row ${row + 1}, column ${column + 1}` }),
             EditorView.updateListener.of((update) => {
-              if (update.docChanged && !update.transactions.some((tr) => tr.annotation(fromDocument))) this.write();
+              if (update.docChanged && !update.transactions.some((tr) => tr.annotation(fromDocument))) {
+                this.write(update.transactions.some((tr) => tr.annotation(isolateHistory)));
+              }
               if (update.docChanged || update.selectionSet) this.options.onCell(update.view);
             }),
           ],
@@ -284,22 +291,29 @@ class DrawnTable {
   }
 
   /** The cell's text changed: change just that cell in the document. */
-  write() {
+  write(apart) {
     const { row, column, view } = this.active;
+    const changes = this.cellChanges(row, { [column]: view.state.doc.toString() });
+    if (!changes.length) return;
+    // What is one step to undo in the cell is one step in the document.
+    const annotations = apart ? [tableEdit.of(true), isolateHistory.of("full")] : tableEdit.of(true);
+    this.view.dispatch({ changes, annotations, userEvent: "input.type" });
+  }
+
+  /** The changes that give cells of a row new texts, by column. */
+  cellChanges(row, texts) {
     const line = this.model.rows[row];
-    const source = toSource(view.state.doc.toString());
-    const cell = line.cells[column];
-    if (cell && source === cell.source.trim()) return;
-    let change;
-    if (cell && line.whole) {
-      change = difference(cell.from, cell.source, source ? ` ${source} ` : "  ");
-    } else {
-      // A row short of cells or of its outer pipes: write it out in full.
-      const sources = this.sources(line);
-      sources[column] = source;
-      change = difference(line.from, this.view.state.sliceDoc(line.from, line.to), rowSource(line.prefix, sources));
+    const changed = Object.entries(texts)
+      .map(([column, text]) => [line.cells[column], toSource(text), column])
+      .filter(([cell, source]) => !cell || source !== cell.source.trim());
+    if (!changed.length) return [];
+    if (line.whole && changed.every(([cell]) => cell)) {
+      return changed.map(([cell, source]) => difference(cell.from, cell.source, source ? ` ${source} ` : "  "));
     }
-    this.view.dispatch({ changes: change, annotations: tableEdit.of(true), userEvent: "input.type" });
+    // A row short of cells or of its outer pipes: write it out in full.
+    const sources = this.sources(line);
+    for (const [, source, column] of changed) sources[column] = source;
+    return [difference(line.from, this.view.state.sliceDoc(line.from, line.to), rowSource(line.prefix, sources))];
   }
 
   /** The document changed under the cell in use, by undo or from elsewhere. */
@@ -471,7 +485,7 @@ class DrawnTable {
   }
 
   click(ev) {
-    if (ev.target.closest("a, button, .cm-editor .cm-np-editing")) return;
+    if (ev.target.closest("a, button, img[data-picture], .cm-editor .cm-np-editing")) return;
     const at = this.cellAt(ev.target);
     if (!at || (this.active?.row === at[0] && this.active.column === at[1])) return;
     // The end of dragging over text to copy it, not a click.
@@ -559,7 +573,8 @@ class TableWidget extends WidgetType {
 /**
  * The extension that draws every table. `options` has:
  * `renderInline(text)`, the HTML of a cell; `hydrate(element, onResize)`, which
- * loads the pictures in it; `cellExtensions(addFiles)`, what a cell's editor is
+ * loads the pictures in it; `pressPicture(event, img)`, for a press on one of them;
+ * `cellExtensions(addFiles)`, what a cell's editor is
  * made of; `addFiles(files, position, inTable)`; and `onCell(view)`, called with
  * the editor of the cell in use, or null.
  */
@@ -644,6 +659,7 @@ export const tables = (options) => {
    * deleting would leave there is moved off by as many lines as it takes.
    */
   const guard = EditorState.transactionFilter.of((tr) => {
+    if (!tr.docChanged || tr.annotation(tableEdit)) return tr;
     if (tr.isUserEvent("move")) {
       // Moving lines past a table, or up against one, would mix the two.
       let near = false;
@@ -652,7 +668,7 @@ export const tables = (options) => {
       });
       return near ? [] : tr;
     }
-    if (!tr.docChanged || tr.annotation(tableEdit) || !(tr.isUserEvent("input") || tr.isUserEvent("delete"))) return tr;
+    if (!tr.isUserEvent("input") && !tr.isUserEvent("delete")) return tr;
     const changes = [];
     tr.changes.iterChanges((from, to, _fromB, _toB, inserted) => changes.push({ from, to, insert: inserted.toString() }));
     if (changes.length !== 1) return tr;

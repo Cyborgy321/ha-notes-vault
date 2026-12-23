@@ -45,6 +45,7 @@ import {
   pictureWidth,
   solidPictures,
 } from "./images.js";
+import { arrangeTheme, createArrange, selectedPicture } from "./arrange.js";
 import { redrawTables, tables } from "./table.js";
 import { createToolbar } from "./toolbar.js";
 
@@ -192,7 +193,7 @@ const activeLines = (view) => {
   return lines;
 };
 
-const buildDecorations = (view, resolveLink, imageUrl, solidPictures) => {
+const buildDecorations = (view, resolveLink, drawPicture) => {
   const { state } = view;
   const doc = state.doc;
   const active = activeLines(view);
@@ -311,15 +312,15 @@ const buildDecorations = (view, resolveLink, imageUrl, solidPictures) => {
       const end = start + match[0].length;
       if (code.some(([a, b]) => start < b && end > a)) continue;
       const target = match[2].trim();
-      const picture = match[1] && isPicture(target) ? new PictureWidget(target, pictureWidth(match[4]), imageUrl) : null;
-      if (!(picture && solidPictures) && (isActive(start) || isActive(end))) {
-        decorations.push(Decoration.mark({ class: "cm-np-wikisource" }).range(start, end));
-        // Still in view while the text behind it is edited.
-        if (picture) decorations.push(Decoration.widget({ widget: picture, side: 1 }).range(end));
+      if (match[1] && isPicture(target)) {
+        // Drawn on the line being edited too: there are buttons for what its text says.
+        const { main } = state.selection;
+        const widget = drawPicture(target, pictureWidth(match[4]), main.from === start && main.to === end);
+        decorations.push(Decoration.replace({ widget }).range(start, end));
         continue;
       }
-      if (picture) {
-        decorations.push(Decoration.replace({ widget: picture }).range(start, end));
+      if (isActive(start) || isActive(end)) {
+        decorations.push(Decoration.mark({ class: "cm-np-wikisource" }).range(start, end));
         continue;
       }
       const resolved = resolveLink?.(target) || null;
@@ -336,12 +337,12 @@ const buildDecorations = (view, resolveLink, imageUrl, solidPictures) => {
   return Decoration.set(decorations, true);
 };
 
-/** `solidPictures` keeps pictures drawn on the line being edited too. */
-const livePreview = (resolveLink, imageUrl, solidPictures = false) =>
+/** `drawPicture(name, width, selected)` is the widget for a picture. */
+const livePreview = (resolveLink, drawPicture) =>
   ViewPlugin.fromClass(
     class {
       constructor(view) {
-        this.decorations = buildDecorations(view, resolveLink, imageUrl, solidPictures);
+        this.decorations = buildDecorations(view, resolveLink, drawPicture);
       }
 
       update(update) {
@@ -353,7 +354,7 @@ const livePreview = (resolveLink, imageUrl, solidPictures = false) =>
           update.transactions.some((tr) => tr.effects.some((e) => e.is(refreshLinks))) ||
           syntaxTree(update.startState) !== syntaxTree(update.state)
         ) {
-          this.decorations = buildDecorations(update.view, resolveLink, imageUrl, solidPictures);
+          this.decorations = buildDecorations(update.view, resolveLink, drawPicture);
         }
       }
     },
@@ -380,6 +381,7 @@ const emphasise = (html) =>
 const renderInline = (text, resolveLink) => {
   // Finished pieces are set aside, out of reach of the later patterns.
   const done = [];
+  let nth = 0;
   const keep = (html) => `\u0000${done.push(html) - 1}\u0000`;
   const format = (raw) =>
     emphasise(escapeHtml(raw.replace(/\\([!-/:-@[-`{-~])/g, (_m, char) => keep(escapeHtml(char)))));
@@ -389,7 +391,7 @@ const renderInline = (text, resolveLink) => {
     .replace(/!\[\[([^\]|]+)(?:\|([^\]]*))?\]\]/g, (match, target, label) => {
       if (!isPicture(target.trim())) return match;
       const width = pictureWidth(label);
-      return keep(`<img alt="Picture" data-picture="${escapeHtml(target.trim())}"${width ? ` width="${width}"` : ""}>`);
+      return keep(`<img alt="Picture" draggable="false" data-nth="${nth++}" data-picture="${escapeHtml(target.trim())}"${width ? ` width="${width}"` : ""}>`);
     })
     .replace(/\[\[([^\]|#^]+)(?:[#^][^\]|]*)?(?:\|([^\]]*))?\]\]/g, (_m, target, label) => {
       const resolved = resolveLink?.(target.trim()) || null;
@@ -512,7 +514,7 @@ const theme = EditorView.theme({
     "-webkit-user-select": "text",
     cursor: "text",
   },
-  ".cm-np-table-scroll": { overflowX: "auto" },
+  ".cm-np-table-scroll": { overflowX: "auto", overflowY: "hidden" },
   ".cm-np-table-bar": { display: "flex", gap: "2px", paddingTop: "4px", userSelect: "none" },
   ".cm-np-table-bar[hidden]": { display: "none" },
   ".cm-np-table-bar button": {
@@ -567,7 +569,7 @@ const theme = EditorView.theme({
     verticalAlign: "top",
   },
   // A column would otherwise be squeezed to make a picture in it fit.
-  ".cm-np-table img": { maxWidth: "320px" },
+  ".cm-np-table img:not([width])": { maxWidth: "320px" },
   ".cm-np-uploading, .cm-np-missing": {
     color: "var(--secondary-text-color)",
     fontStyle: "italic",
@@ -676,6 +678,18 @@ export function createEditor({
 
   const pictures = createPictures({ upload: uploadImage, onError, getView: () => view });
 
+  const arrange = createArrange({ getView: () => view, getCell: () => cell });
+  const preview = [
+    livePreview(resolveLink, (name, width, selected) => new PictureWidget(name, width, selected, imageUrl, arrange)),
+    solidPictures,
+    arrange.extension,
+    arrangeTheme,
+  ];
+  const updateToolbar = () => {
+    const { state } = cell || view;
+    toolbar?.update(state, !!cell, selectedPicture(state));
+  };
+
   /** What writing is like anywhere, the note and a table cell alike. */
   const writing = (language) => [
     closeBrackets(),
@@ -699,7 +713,7 @@ export function createEditor({
 
   const modes = {
     formatted: [
-      livePreview(resolveLink, imageUrl),
+      preview,
       tables({
         renderInline: (text) => renderInline(text, resolveLink),
         hydrate: (element, onResize) => {
@@ -710,15 +724,15 @@ export function createEditor({
         cellExtensions: (addToCell) => [
           scrollMargins,
           writing(cellLanguage),
-          livePreview(resolveLink, imageUrl, true),
-          solidPictures,
+          preview,
           pictures.cellExtension(addToCell),
           keymap.of([...closeBracketsKeymap, ...defaultKeymap]),
         ],
         addFiles: pictures.add,
+        pressPicture: arrange.pressInCell,
         onCell: (active) => {
           cell = active;
-          toolbar?.update((cell || view).state, !!cell);
+          updateToolbar();
         },
         // Whether a cell that went away took the cursor with it.
         lostFocus: () => !root.activeElement || view.hasFocus,
@@ -735,7 +749,7 @@ export function createEditor({
     view.dispatch({ effects: modeSlot.reconfigure(modes[current]) });
     if (hadFocus) view.focus();
     toolbar.setMode(current);
-    toolbar.update(view.state);
+    updateToolbar();
   };
   /** Pick pictures from the device, for a phone or anyone who'd rather not drag. */
   const pickPictures = () => {
@@ -763,6 +777,7 @@ export function createEditor({
     getView: (id) => (cell && id !== "undo" && id !== "redo" ? cell : view),
     refocus: () => (cell || view).focus(),
     onPicture: uploadImage && pickPictures,
+    onArrange: arrange.act,
     onMode: (value) => {
       if (value === current) return;
       setMode(value);
@@ -792,13 +807,13 @@ export function createEditor({
         placeholder(hint || ""),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) onChange?.(update.state.doc.toString());
-          if (!cell && (update.docChanged || update.selectionSet)) toolbar.update(update.state);
+          if (!cell && (update.docChanged || update.selectionSet)) toolbar.update(update.state, false, selectedPicture(update.state));
         }),
       ],
     }),
   });
   toolbar.setMode(current);
-  toolbar.update(view.state);
+  updateToolbar();
 
   /** On to the end of the note, on a line of its own if it ends in a table. */
   const focusEnd = () => {
@@ -829,9 +844,9 @@ export function createEditor({
     get hasFocus() {
       return view.hasFocus || !!cell?.hasFocus;
     },
-    /** Whether a table cell is being edited, which Escape leaves first. */
-    get inCell() {
-      return !!cell;
+    /** Whether a table cell or a picture is in use, which Escape leaves first. */
+    get inPart() {
+      return !!cell || (current === "formatted" && view.hasFocus && !!selectedPicture(view.state));
     },
     get uploading() {
       return pictures.busy;
@@ -854,6 +869,7 @@ export function createEditor({
     focusEnd,
     destroy() {
       pictures.close();
+      arrange.destroy();
       parent.removeEventListener("dragover", over);
       parent.removeEventListener("drop", drop);
       view.destroy();

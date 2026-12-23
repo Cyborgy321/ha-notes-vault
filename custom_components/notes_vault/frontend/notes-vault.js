@@ -249,7 +249,7 @@ const renderWikilinks = (text, links, { inPanel, canBrowse, notePaths, missing, 
         pictures?.add(target);
         return "*Loading picture…*";
       }
-      const width = /^\d{1,4}(?=x\d+$|$)/.exec(label || "")?.[0];
+      const width = /(?:^|\|)(\d{1,4})(?:x\d+)?$/.exec(label || "")?.[1];
       return `<img src="${escapeHtml(url)}" alt="Picture"${width ? ` width="${width}"` : ""}>`;
     }
     if (bang) {
@@ -570,8 +570,8 @@ class NotesVaultNote extends HTMLElement {
           else this._save();
         } else if (ev.key === "Escape") {
           // The completion list closes first, and the panel has nothing to cancel.
-          // A table cell is left before the editor is.
-          if (this._editor?.inCell || this._autosaves || this.shadowRoot.querySelector(".cm-tooltip-autocomplete")) return;
+          // A table cell or a picture is left before the editor is.
+          if (this._editor?.inPart || this._autosaves || this.shadowRoot.querySelector(".cm-tooltip-autocomplete")) return;
           // Close the editor, not the dialog around it.
           ev.preventDefault();
           ev.stopPropagation();

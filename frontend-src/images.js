@@ -3,6 +3,7 @@
  * a note holds. A picture is written as `![[name.png]]`, the way Obsidian does.
  */
 
+import { syntaxTree } from "@codemirror/language";
 import { RangeSet, StateEffect, StateField } from "@codemirror/state";
 import { Decoration, EditorView, WidgetType, dropCursor } from "@codemirror/view";
 import { tableEdit } from "./table.js";
@@ -14,8 +15,16 @@ export const PICTURES = "image/png,image/jpeg,image/gif,image/webp,image/avif";
 const NAME = /^[a-z0-9-]+-[0-9a-f]{10}\.(?:png|jpg|gif|webp|avif)$/;
 export const isPicture = (target) => NAME.test(target);
 
-/** The width in `![[name.png|300]]`. */
-export const pictureWidth = (label) => /^\d{1,4}(?=x\d+$|$)/.exec(label || "")?.[0] || "";
+/** The width in `![[name.png|300]]`, which can follow a caption: `|Fuse box|300`. */
+export const pictureWidth = (label) => /(?:^|\|)(\d{1,4})(?:x\d+)?$/.exec(label || "")?.[1] || "";
+
+/** Whether a place in the text is code, where a picture's text is only that. */
+export const isCode = (state, pos) => {
+  for (let node = syntaxTree(state).resolveInner(pos, 1); node; node = node.parent) {
+    if (/Code(?!Mark)/.test(node.name)) return true;
+  }
+  return false;
+};
 
 /** Fill in the address of a picture, or say it's gone. */
 export const loadPicture = (img, name, imageUrl, onResize) => {
@@ -32,32 +41,56 @@ export const loadPicture = (img, name, imageUrl, onResize) => {
 };
 
 export class PictureWidget extends WidgetType {
-  constructor(name, width, imageUrl) {
+  /** `arrange` handles a press on the picture, and on the corner that resizes it. */
+  constructor(name, width, selected, imageUrl, arrange) {
     super();
     this.name = name;
     this.width = width;
+    this.selected = selected;
     this.imageUrl = imageUrl;
+    this.arrange = arrange;
   }
 
   eq(other) {
-    return other.name === this.name && other.width === this.width;
+    return other.name === this.name && other.width === this.width && other.selected === this.selected;
   }
 
   toDOM(view) {
     const wrap = document.createElement("span");
     wrap.className = "cm-np-picture";
+    wrap.npPicture = { view, name: this.name };
     const img = document.createElement("img");
     img.alt = "Picture";
     img.draggable = false;
-    if (this.width) img.width = Number(this.width);
-    wrap.append(img);
+    const handle = document.createElement("span");
+    handle.className = "cm-np-handle";
+    wrap.append(img, handle);
+    wrap.addEventListener("mousedown", (ev) => ev.preventDefault());
+    handle.addEventListener("pointerdown", (ev) => this.arrange.startResize(ev, wrap));
+    wrap.addEventListener("pointerdown", (ev) => ev.target !== handle && this.arrange.press(ev, wrap));
+    this.show(wrap);
     loadPicture(img, this.name, this.imageUrl, () => view.requestMeasure());
     return wrap;
   }
 
-  // A click puts the cursor there, which shows the text behind it.
-  ignoreEvent() {
-    return false;
+  /** The same picture in another size stays the same element, so it can't flicker. */
+  updateDOM(wrap, view) {
+    if (wrap.npPicture?.name !== this.name || wrap.npPicture.view !== view) return false;
+    this.show(wrap);
+    return true;
+  }
+
+  show(wrap) {
+    wrap.classList.toggle("cm-np-selected", this.selected);
+    const img = wrap.querySelector("img");
+    if (!img) return;
+    if (this.width) img.setAttribute("width", this.width);
+    else img.removeAttribute("width");
+  }
+
+  // Presses are the picture's own, but files can be dropped on it.
+  ignoreEvent(ev) {
+    return !/^dr(?:ag|op)/.test(ev.type);
   }
 }
 
@@ -65,7 +98,7 @@ export class PictureWidget extends WidgetType {
 export const solidPictures = EditorView.atomicRanges.of((view) => {
   const found = [];
   for (const match of view.state.doc.toString().matchAll(/!\[\[([^\]|\n]+)(?:\|[^\]\n]*)?\]\]/g)) {
-    if (isPicture(match[1].trim())) found.push(Decoration.mark({}).range(match.index, match.index + match[0].length));
+    if (isPicture(match[1].trim()) && !isCode(view.state, match.index)) found.push(Decoration.mark({}).range(match.index, match.index + match[0].length));
   }
   return RangeSet.of(found);
 });

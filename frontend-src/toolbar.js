@@ -28,6 +28,16 @@ const BUTTONS = [
   ["divider", "Divider", "minus", commands.insertDivider],
 ];
 
+/** What the row offers instead while a picture is selected. */
+const PICTURE_BUTTONS = [
+  ["small", "Small", "size-s"],
+  ["medium", "Medium", "size-m"],
+  ["full", "Full size", "arrow-expand-horizontal"],
+  ["up", "Move picture up", "arrow-up"],
+  ["down", "Move picture down", "arrow-down"],
+  ["delete", "Delete picture", "delete-outline"],
+];
+
 /** Blocks, which a table cell can't hold. */
 const NOT_IN_CELL = new Set(["heading", "bullet", "ordered", "task", "quote", "codeblock", "table", "divider"]);
 
@@ -58,6 +68,9 @@ const CSS = `
     display: inline-flex; align-items: center; justify-content: center;
     width: 32px; height: 32px; padding: 0; border-radius: 6px; --mdc-icon-size: 20px;
   }
+  /* These all fit on a phone, so that none has to be looked for. */
+  .cm-np-tools.cm-np-for-picture button { flex: 0 1 42px; min-width: 30px; }
+  .cm-np-tools button[hidden] { display: none; }
   .cm-np-tools button:disabled { opacity: 0.35; cursor: default; }
   .cm-np-tools button:not(:disabled):hover { background: var(--secondary-background-color); }
   .cm-np-tools button[aria-pressed="true"] {
@@ -90,9 +103,10 @@ const button = (label, title) => {
 /**
  * Builds the bar into `parent`. `getView(id)` is the editor a button acts on and
  * `refocus()` returns to it. `onPicture()` picks a picture to add, and without it
- * there's no button for that. `onMode(mode)` fires when the switch is used.
+ * there's no button for that. `onArrange(action)` does something to the selected
+ * picture. `onMode(mode)` fires when the switch is used.
  */
-export function createToolbar({ parent, getView, refocus, onPicture, onMode }) {
+export function createToolbar({ parent, getView, refocus, onPicture, onArrange, onMode }) {
   const mac = /Mac|iPhone|iPad/.test(navigator.platform);
   const bar = document.createElement("div");
   bar.className = "cm-np-bar";
@@ -129,20 +143,38 @@ export function createToolbar({ parent, getView, refocus, onPicture, onMode }) {
     return el;
   });
 
+  const pictureButtons = PICTURE_BUTTONS.map(([action, label, icon]) => {
+    const el = button(label, label);
+    el.dataset.picture = action;
+    el.tabIndex = -1;
+    el.hidden = true;
+    el.innerHTML = `<ha-icon icon="mdi:${icon}"></ha-icon>`;
+    el.addEventListener("click", () => {
+      const focused = el.matches(":focus");
+      onArrange(action);
+      // Gone with the picture: a keyboard goes on in the text.
+      if (focused && el.hidden) refocus();
+    });
+    tools.append(el);
+    return el;
+  });
+  const everything = [...buttons, ...pictureButtons];
+
   // One tab stop for the row; the arrow keys move along it.
-  const rove = (to) => buttons.forEach((el) => (el.tabIndex = el === to ? 0 : -1));
+  const rove = (to) => everything.forEach((el) => (el.tabIndex = el === to ? 0 : -1));
   tools.addEventListener("focusin", (ev) => rove(ev.target.closest("button")));
   tools.addEventListener("keydown", (ev) => {
-    const at = buttons.indexOf(ev.target.closest("button"));
+    const shown = everything.filter((el) => !el.hidden);
+    const at = shown.indexOf(ev.target.closest("button"));
     const to = {
       ArrowLeft: at - 1,
       ArrowRight: at + 1,
       Home: 0,
-      End: buttons.length - 1,
+      End: shown.length - 1,
     }[ev.key];
     if (to === undefined || at < 0) return;
     ev.preventDefault();
-    const next = buttons[(to + buttons.length) % buttons.length];
+    const next = shown[(to + shown.length) % shown.length];
     rove(next);
     next.focus();
   });
@@ -166,8 +198,12 @@ export function createToolbar({ parent, getView, refocus, onPicture, onMode }) {
       for (const el of switches) el.setAttribute("aria-pressed", String(el.dataset.mode === mode));
     },
     /** Light up the buttons that apply where the cursor is. */
-    update(state, inCell = false) {
+    update(state, inCell = false, picture = null) {
       if (tools.hidden) return;
+      tools.classList.toggle("cm-np-for-picture", !!picture);
+      for (const el of pictureButtons) el.hidden = !picture;
+      for (const el of buttons) el.hidden = !!picture && !["undo", "redo"].includes(el.dataset.format);
+      if (everything.some((el) => el.hidden && el.tabIndex === 0)) rove(buttons[0]);
       const on = commands.activeFormats(state);
       for (const el of buttons) {
         const id = el.dataset.format;
