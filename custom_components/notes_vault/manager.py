@@ -1575,15 +1575,18 @@ class NotesVault:
         source: str = "ui",
         check_mtime: bool = False,
         mtime: float | None = None,
+        keep_previous: bool = False,
     ) -> dict[str, Any]:
         """Replace the body of any note, keeping its frontmatter. Creates it if missing.
 
         With `check_mtime`, the write is refused if the file changed since `mtime`,
         the version the writer started from (None for a note it believed was new).
+        `keep_previous` copies what's being replaced to the trash.
         """
         path = self.vault.normalize(path)
         if not path.endswith(MARKDOWN_SUFFIX):
             path += MARKDOWN_SUFFIX
+        key = self.key_for_path(path)
 
         def _write() -> None:
             if check_mtime:
@@ -1592,6 +1595,14 @@ class NotesVault:
                 self.vault.read_note(path) if self.vault.exists(path) else Note({}, "")
             )
             text = body.strip("\n")
+            # An empty note or an untouched template isn't worth keeping.
+            if (
+                keep_previous
+                and note.body.strip()
+                and note.body.strip() != text.strip()
+                and not (key and self._is_untouched(key, note.body))
+            ):
+                self.vault.keep_version(path)
             self.vault.write_text(
                 path, render_note(note.frontmatter, text + "\n" if text else "")
             )

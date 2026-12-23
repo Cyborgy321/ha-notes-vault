@@ -139,6 +139,8 @@ async def ws_get(hass, connection, msg, manager: NotesVault) -> dict[str, Any]:
         # The modification time of the version being edited, null for a new note.
         # Without it the save overwrites whatever is there.
         vol.Optional("mtime"): vol.Any(None, vol.Coerce(float)),
+        # Copy what is being replaced to the trash first.
+        vol.Optional("keep_version", default=False): bool,
         **_TARGET_OR_PATH,
     }
 )
@@ -150,7 +152,11 @@ async def ws_set(hass, connection, msg, manager: NotesVault) -> dict[str, Any]:
     check = "mtime" in msg
     if "path" in msg:
         return await manager.async_set_file(
-            msg["path"], msg["note"], check_mtime=check, mtime=msg.get("mtime")
+            msg["path"],
+            msg["note"],
+            check_mtime=check,
+            mtime=msg.get("mtime"),
+            keep_previous=msg["keep_version"],
         )
     return await manager.async_set_note(
         _target(manager, msg),
@@ -158,6 +164,7 @@ async def ws_set(hass, connection, msg, manager: NotesVault) -> dict[str, Any]:
         source="ui",
         check_mtime=check,
         mtime=msg.get("mtime"),
+        keep_previous=msg["keep_version"],
     )
 
 
