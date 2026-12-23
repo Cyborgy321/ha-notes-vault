@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
 from homeassistant.core import HomeAssistant
 
 from custom_components.notes_vault.const import DAV_URL, DOMAIN
@@ -97,6 +98,46 @@ async def test_replaced_note_is_kept(
     await _call(hass, "write_file", path="Network.md", content="VLAN 10")
     await _call(hass, "write_file", path="Network.md", content="VLAN 20")
     assert any(n.startswith("Network (") for n in _trash(vault_dir))
+
+
+@pytest.mark.parametrize(
+    "where", [{"entity_id": LAMP}, {"path": "Network.md"}], ids=["target", "path"]
+)
+async def test_save_keeps_a_version_on_request(
+    hass: HomeAssistant,
+    home: dict,
+    manager: NotesVault,
+    hass_ws_client,
+    vault_dir: Path,
+    where: dict,
+) -> None:
+    """A websocket save keeps the old version only when asked, and only if it saves."""
+    ws = await hass_ws_client(hass)
+
+    async def save(note: str, **extra):
+        await ws.send_json_auto_id(
+            {"type": "notes_vault/set", "note": note, **where, **extra}
+        )
+        return await ws.receive_json()
+
+    # A new note, or one still holding its template, has no version to keep.
+    first = (await save("One", keep_version=True))["result"]
+    assert _trash(vault_dir) == []
+
+    # Unchanged content, and saves that don't ask, keep nothing.
+    assert (await save("One", keep_version=True))["success"]
+    assert (await save("Two"))["success"]
+    assert (await save("Three", keep_version=False))["success"]
+    assert _trash(vault_dir) == []
+
+    # A conflicting save is refused before anything is copied.
+    reply = await save("Mine", keep_version=True, mtime=first["mtime"] - 10)
+    assert reply["error"]["code"] == "changed"
+    assert _trash(vault_dir) == []
+
+    assert (await save("Four", keep_version=True))["success"]
+    (kept,) = _trash(vault_dir)
+    assert "Three" in (vault_dir / ".trash" / kept).read_text()
 
 
 async def test_delete_goes_to_trash(

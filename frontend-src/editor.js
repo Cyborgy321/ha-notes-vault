@@ -4,6 +4,7 @@
  * Markdown is rendered where it is written. Headings are headings, emphasis is
  * emphasis, links and [[wikilinks]] are links, tasks are checkboxes. The syntax
  * comes back on the line the cursor is on, so it can be edited, and only there.
+ * The other mode is the plain Markdown source, with none of that.
  *
  * Built into custom_components/notes_vault/frontend/editor.js by `npm run build`
  * and loaded by notes-vault.js the first time a note is edited, so pages that only
@@ -23,7 +24,7 @@ import {
   syntaxHighlighting,
   syntaxTree,
 } from "@codemirror/language";
-import { EditorState, StateEffect, StateField } from "@codemirror/state";
+import { Compartment, EditorState, StateEffect, StateField } from "@codemirror/state";
 import {
   Decoration,
   EditorView,
@@ -33,6 +34,8 @@ import {
   placeholder,
 } from "@codemirror/view";
 import { tags } from "@lezer/highlight";
+import { insertLink, toggleBold, toggleItalic } from "./commands.js";
+import { createToolbar } from "./toolbar.js";
 
 const WIKILINK = /(!?)\[\[([^\]|#^\n]+)([#^][^\]|\n]*)?(?:\|([^\]\n]*))?\]\]/g;
 
@@ -43,6 +46,15 @@ const CODE_NODES = new Set(["InlineCode", "FencedCode", "CodeBlock", "CodeText"]
 const refreshLinks = StateEffect.define();
 
 const fileName = (path) => (path || "").split("/").pop().replace(/\.md$/, "");
+
+/** False for a link that would run code when followed, whatever a note says. */
+const isSafeHref = (href) => {
+  try {
+    return !["javascript:", "data:", "vbscript:"].includes(new URL(href, location.href).protocol);
+  } catch (err) {
+    return false;
+  }
+};
 
 class LinkWidget extends WidgetType {
   constructor(label, href, { external = false, unresolved = false } = {}) {
@@ -96,14 +108,31 @@ class CheckboxWidget extends WidgetType {
     const box = document.createElement("input");
     box.type = "checkbox";
     box.className = "cm-np-task";
-    box.checked = this.checked;
-    box.addEventListener("mousedown", (ev) => {
+    box.setAttribute("aria-label", "Task done");
+    this.updateDOM(box);
+    // Pressing it mustn't take focus from the text.
+    box.addEventListener("mousedown", (ev) => ev.preventDefault());
+    // Enter as well as Space, which a checkbox turns into a click by itself.
+    box.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter") return;
       ev.preventDefault();
+      box.click();
+    });
+    box.addEventListener("click", () => {
+      const pos = Number(box.dataset.pos);
       view.dispatch({
-        changes: { from: this.pos + 1, to: this.pos + 2, insert: this.checked ? " " : "x" },
+        changes: { from: pos + 1, to: pos + 2, insert: box.checked ? "x" : " " },
+        userEvent: "input.task",
       });
     });
     return box;
+  }
+
+  // The same element is kept when it's ticked, so keyboard focus stays on it.
+  updateDOM(box) {
+    box.checked = this.checked;
+    box.dataset.pos = this.pos;
+    return true;
   }
 
   // The checkbox toggles itself; the editor mustn't also move the cursor onto it,
@@ -251,7 +280,7 @@ const buildDecorations = (view, resolveLink) => {
             if (!match) return;
             decorations.push(
               Decoration.replace({
-                widget: new LinkWidget(match[1] || match[2], match[2], {
+                widget: new LinkWidget(match[1] || match[2], isSafeHref(match[2]) ? match[2] : null, {
                   external: /^[a-z][a-z0-9+.-]*:/i.test(match[2]),
                 }),
               }).range(node.from, node.to),
@@ -327,30 +356,45 @@ const trackFocus = EditorView.focusChangeEffect.of((_state, focusing) => setFocu
 const escapeHtml = (text) =>
   text.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
-/** Inline Markdown inside a table cell: emphasis, code, links and wikilinks. */
-const renderInline = (text, resolveLink) => {
-  const code = [];
-  let html = escapeHtml(text).replace(/`([^`]+)`/g, (_m, inner) => {
-    code.push(`<code>${inner}</code>`);
-    return `\u0000${code.length - 1}\u0000`;
-  });
-  html = html
-    .replace(/\[\[([^\]|#^]+)(?:[#^][^\]|]*)?(?:\|([^\]]*))?\]\]/g, (_m, target, label) => {
-      const resolved = resolveLink?.(target.trim()) || null;
-      const shown = label || resolved?.label || fileName(target);
-      const cls = `cm-np-link${resolved?.exists ? "" : " cm-np-unresolved"}`;
-      return resolved?.href ? `<a class="${cls}" href="${resolved.href}">${shown}</a>` : `<span class="${cls}">${shown}</span>`;
-    })
-    .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, label, href) =>
-      /^(https?:|\/|#)/.test(href)
-        ? `<a class="cm-np-link" href="${href}"${/^https?:/.test(href) ? ' target="_blank" rel="noopener noreferrer"' : ""}>${label}</a>`
-        : label,
-    )
+/** Emphasis in text that is already escaped. */
+const emphasise = (html) =>
+  html
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/__([^_]+)__/g, "<strong>$1</strong>")
     .replace(/(^|[^*])\*([^*]+)\*/g, "$1<em>$2</em>")
     .replace(/~~([^~]+)~~/g, "<s>$1</s>");
-  return html.replace(/\u0000(\d+)\u0000/g, (_m, i) => code[Number(i)]);
+
+/**
+ * Inline Markdown inside a table cell: emphasis, code, links and wikilinks.
+ * Links are matched in the raw text, so a target with `&` or a quote in it still
+ * resolves, and everything put into the HTML is escaped, once.
+ */
+const renderInline = (text, resolveLink) => {
+  // Finished pieces are set aside, out of reach of the later patterns.
+  const done = [];
+  const keep = (html) => `\u0000${done.push(html) - 1}\u0000`;
+  const format = (raw) => emphasise(escapeHtml(raw));
+  const raw = text
+    .replaceAll("\u0000", "")
+    .replace(/`([^`]+)`/g, (_m, inner) => keep(`<code>${escapeHtml(inner)}</code>`))
+    .replace(/\[\[([^\]|#^]+)(?:[#^][^\]|]*)?(?:\|([^\]]*))?\]\]/g, (_m, target, label) => {
+      const resolved = resolveLink?.(target.trim()) || null;
+      const shown = format(label || resolved?.label || fileName(target));
+      const cls = `cm-np-link${resolved?.exists ? "" : " cm-np-unresolved"}`;
+      return keep(
+        resolved?.href
+          ? `<a class="${cls}" href="${escapeHtml(resolved.href)}">${shown}</a>`
+          : `<span class="${cls}">${shown}</span>`,
+      );
+    })
+    // An address holding a finished piece would get HTML inside its attribute.
+    .replace(/\[([^\]]+)\]\(([^)\s\u0000]+)\)/g, (_m, label, href) => {
+      if (!/^(https?:|\/|#)/.test(href)) return keep(format(label));
+      const external = /^https?:/.test(href) ? ' target="_blank" rel="noopener noreferrer"' : "";
+      return keep(`<a class="cm-np-link" href="${escapeHtml(href)}"${external}>${format(label)}</a>`);
+    });
+  const restore = (html) => html.replace(/\u0000(\d+)\u0000/g, (_m, i) => restore(done[Number(i)]));
+  return restore(format(raw));
 };
 
 /** The cells of one table row, without the outer pipes. Escaped pipes stay text. */
@@ -365,43 +409,59 @@ const tableCells = (line) =>
 class TableWidget extends WidgetType {
   constructor(source, from, resolveLink) {
     super();
-    this.source = source;
     this.from = from;
-    this.resolveLink = resolveLink;
+    this.html = renderTable(source, resolveLink);
   }
 
+  // The rendered HTML, not the source: the same source renders differently once
+  // its links resolve.
   eq(other) {
-    return other.source === this.source && other.from === this.from;
+    return other.html === this.html && other.from === this.from;
   }
 
   toDOM(view) {
-    const [head = [], delimiter = [], ...body] = this.source.split("\n").map(tableCells);
-    const align = delimiter.map((cell) =>
-      /^:-+:$/.test(cell) ? "center" : /-:$/.test(cell) ? "right" : /^:/.test(cell) ? "left" : "",
-    );
-    const cell = (tag, text, i) =>
-      `<${tag}${align[i] ? ` style="text-align:${align[i]}"` : ""}>${renderInline(text ?? "", this.resolveLink)}</${tag}>`;
     const wrap = document.createElement("div");
     wrap.className = "cm-np-table";
-    wrap.innerHTML = `<table><thead><tr>${head.map((t, i) => cell("th", t, i)).join("")}</tr></thead><tbody>${body
-      .map((row) => `<tr>${head.map((_h, i) => cell("td", row[i], i)).join("")}</tr>`)
-      .join("")}</tbody></table>`;
-    // A click anywhere but a link edits the table, as in Obsidian: the cursor goes
-    // into it and the Markdown comes back.
-    wrap.addEventListener("mousedown", (ev) => {
-      if (ev.target.closest("a")) return;
-      ev.preventDefault();
-      view.dispatch({ selection: { anchor: this.from } });
+    // Focusable, so selecting text in the table takes focus from the editor,
+    // which would otherwise put its own cursor back over the selection.
+    wrap.tabIndex = -1;
+    const edit = document.createElement("button");
+    edit.type = "button";
+    edit.className = "cm-np-table-edit";
+    edit.title = "Edit table";
+    edit.setAttribute("aria-label", "Edit table");
+    edit.innerHTML = '<ha-icon icon="mdi:table-edit"></ha-icon>';
+    edit.addEventListener("mousedown", (ev) => ev.preventDefault());
+    // The cursor goes into the table and its Markdown comes back.
+    edit.addEventListener("click", () => {
+      view.dispatch({ selection: { anchor: this.from }, scrollIntoView: true });
       view.focus();
     });
+    const scroll = document.createElement("div");
+    scroll.className = "cm-np-table-scroll";
+    scroll.innerHTML = this.html;
+    wrap.append(edit, scroll);
     return wrap;
   }
 
-  // Links go to the note element, clicks elsewhere are handled above.
+  // Links go to the note element, the button handles itself, and the rest is
+  // the browser's to select and copy.
   ignoreEvent() {
     return true;
   }
 }
+
+const renderTable = (source, resolveLink) => {
+  const [head = [], delimiter = [], ...body] = source.split("\n").map(tableCells);
+  const align = delimiter.map((cell) =>
+    /^:-+:$/.test(cell) ? "center" : /-:$/.test(cell) ? "right" : /^:/.test(cell) ? "left" : "",
+  );
+  const cell = (tag, text, i) =>
+    `<${tag}${align[i] ? ` style="text-align:${align[i]}"` : ""}>${renderInline(text ?? "", resolveLink)}</${tag}>`;
+  return `<table><thead><tr>${head.map((t, i) => cell("th", t, i)).join("")}</tr></thead><tbody>${body
+    .map((row) => `<tr>${head.map((_h, i) => cell("td", row[i], i)).join("")}</tr>`)
+    .join("")}</tbody></table>`;
+};
 
 /**
  * Tables render unless the cursor is in one. They span lines, which only a state
@@ -445,6 +505,27 @@ const tables = (resolveLink) => {
     },
     provide: (field) => EditorView.decorations.from(field),
   });
+};
+
+/** Up and down step over a rendered table; step into it instead, to edit it. */
+const enterTable = (forward) => (view) => {
+  const range = view.state.selection.main;
+  if (!range.empty) return false;
+  const next = view.moveVertically(range, forward);
+  let target = null;
+  syntaxTree(view.state).iterate({
+    enter(node) {
+      if (node.name !== "Table") return undefined;
+      const from = view.state.doc.lineAt(node.from).from;
+      const last = view.state.doc.lineAt(node.to);
+      if (forward && range.head < from && next.head >= from) target ??= from;
+      if (!forward && range.head > last.to && next.head <= last.to) target = last.from;
+      return false;
+    },
+  });
+  if (target === null) return false;
+  view.dispatch({ selection: { anchor: target }, scrollIntoView: true, userEvent: "select" });
+  return true;
 };
 
 const highlight = HighlightStyle.define([
@@ -510,7 +591,42 @@ const theme = EditorView.theme({
     borderTop: "1px solid var(--divider-color)",
     verticalAlign: "middle",
   },
-  ".cm-np-table": { overflowX: "auto", padding: "4px 0" },
+  // Plain source, symbols and all, lines up best in a fixed-width font.
+  "&.cm-np-source .cm-scroller": { fontFamily: "var(--ha-font-family-code, monospace)" },
+  ".cm-np-table": {
+    display: "flex",
+    flexDirection: "column",
+    padding: "4px 0",
+    outline: "none",
+    userSelect: "text",
+    "-webkit-user-select": "text",
+    cursor: "text",
+  },
+  ".cm-np-table-scroll": { overflowX: "auto" },
+  ".cm-np-table-edit": {
+    alignSelf: "flex-end",
+    display: "inline-flex",
+    alignItems: "center",
+    justifyContent: "center",
+    width: "28px",
+    height: "24px",
+    padding: "0",
+    border: "0",
+    borderRadius: "4px",
+    background: "transparent",
+    color: "var(--secondary-text-color)",
+    cursor: "pointer",
+    userSelect: "none",
+    "--mdc-icon-size": "18px",
+  },
+  // With a mouse it shows on hover or focus; a finger always sees it.
+  "@media (hover: hover) and (pointer: fine)": {
+    ".cm-np-table-edit": { opacity: "0" },
+    ".cm-np-table:hover .cm-np-table-edit, .cm-np-table-edit:focus-visible": { opacity: "1" },
+  },
+  "@media (pointer: coarse)": {
+    ".cm-np-table-edit": { width: "42px", height: "40px" },
+  },
   // The editor wraps lines anywhere, which would squeeze cells to a letter wide;
   // a table wraps at words and scrolls sideways when it doesn't fit.
   ".cm-np-table table": {
@@ -596,15 +712,61 @@ const wikilinkCompletion = (listNotes) => async (context) => {
 };
 
 /**
- * Create an editor in `parent`.
+ * Create an editor in `parent`, with its toolbar above it.
  *
  * `resolveLink(target)` returns `{href, label, exists}` for a wikilink target, or
  * null. `listNotes()` resolves to `[{target, label, detail}]` for completion.
  * `onChange(text)` fires on every edit. `root` is the shadow root the editor lives
- * in, which CodeMirror needs to put its styles where they apply.
+ * in, which CodeMirror needs to put its styles where they apply. `mode` is
+ * "formatted" or "markdown", and `onModeChange(mode)` fires when the user
+ * switches, not when `setMode` is called.
  */
-export function createEditor({ parent, root, doc = "", resolveLink, listNotes, onChange, hint }) {
-  const view = new EditorView({
+export function createEditor({
+  parent,
+  root,
+  doc = "",
+  resolveLink,
+  listNotes,
+  onChange,
+  hint,
+  mode = "formatted",
+  onModeChange,
+}) {
+  const known = (value) => (value === "markdown" ? "markdown" : "formatted");
+  let current = known(mode);
+  let view;
+
+  const modes = {
+    formatted: [
+      livePreview(resolveLink),
+      tables(resolveLink),
+      keymap.of([
+        { key: "ArrowDown", run: enterTable(true) },
+        { key: "ArrowUp", run: enterTable(false) },
+      ]),
+    ],
+    markdown: EditorView.editorAttributes.of({ class: "cm-np-source" }),
+  };
+  const modeSlot = new Compartment();
+
+  const setMode = (value) => {
+    if (known(value) === current) return;
+    current = known(value);
+    view.dispatch({ effects: modeSlot.reconfigure(modes[current]) });
+    toolbar.setMode(current);
+    toolbar.update(view.state);
+  };
+  const toolbar = createToolbar({
+    parent,
+    getView: () => view,
+    onMode: (value) => {
+      if (value === current) return;
+      setMode(value);
+      onModeChange?.(value);
+    },
+  });
+
+  view = new EditorView({
     parent,
     root,
     state: EditorState.create({
@@ -618,10 +780,13 @@ export function createEditor({ parent, root, doc = "", resolveLink, listNotes, o
         syntaxHighlighting(highlight),
         focusState,
         trackFocus,
-        livePreview(resolveLink),
-        tables(resolveLink),
+        modeSlot.of(modes[current]),
         autocompletion({ override: [wikilinkCompletion(listNotes)], icons: false }),
         keymap.of([
+          // Ahead of the defaults, which have their own use for Mod-i.
+          { key: "Mod-b", run: toggleBold, preventDefault: true },
+          { key: "Mod-i", run: toggleItalic, preventDefault: true },
+          { key: "Mod-k", run: insertLink, preventDefault: true },
           // Enter continues a list or a quote, Backspace takes the marker away.
           { key: "Enter", run: insertNewlineContinueMarkup },
           { key: "Backspace", run: deleteMarkupBackward },
@@ -630,14 +795,19 @@ export function createEditor({ parent, root, doc = "", resolveLink, listNotes, o
           ...historyKeymap,
         ]),
         EditorView.lineWrapping,
+        // Keeps the cursor from scrolling in under the sticky bar.
+        EditorView.scrollMargins.of(() => ({ top: toolbar.dom.offsetHeight })),
         placeholder(hint || ""),
         theme,
         EditorView.updateListener.of((update) => {
           if (update.docChanged) onChange?.(update.state.doc.toString());
+          if (update.docChanged || update.selectionSet) toolbar.update(update.state);
         }),
       ],
     }),
   });
+  toolbar.setMode(current);
+  toolbar.update(view.state);
 
   return {
     view,
@@ -652,7 +822,11 @@ export function createEditor({ parent, root, doc = "", resolveLink, listNotes, o
     },
     /** Re-render links, after their targets resolved differently. */
     refreshLinks: () => view.dispatch({ effects: refreshLinks.of(null) }),
+    setMode,
     focus: () => view.focus(),
-    destroy: () => view.destroy(),
+    destroy() {
+      view.destroy();
+      toolbar.destroy();
+    },
   };
 }

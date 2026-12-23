@@ -90,31 +90,329 @@ const haHref = (ha) => {
   return null;
 };
 
+/* -- Markdown source scanning ------------------------------------------------------ */
+
+/**
+ * Find the block code and the task markers in Markdown source. Not a full parser:
+ * whoever relies on `tasks` must check it against what was actually rendered.
+ * Returns `code` as [from, to) ranges and `tasks` as the position of the character
+ * between each task's brackets.
+ */
+const scanMarkdown = (text) => {
+  const code = [];
+  const tasks = [];
+  let fence = null;
+  let lists = [];
+  let depth = 0;
+  let comment = false;
+  // Whether the line before is paragraph text, which indented code can't interrupt.
+  let para = false;
+  let offset = 0;
+  for (const line of text.split("\n")) {
+    const start = offset;
+    const end = start + line.length;
+    offset = end + 1;
+    let rest = line;
+    let quotes = 0;
+    for (let m; (m = /^ {0,3}> ?/.exec(rest)) && (!fence || quotes < fence.quotes); quotes++) rest = rest.slice(m[0].length);
+    if (fence) {
+      // A fence inside a quote or a list item ends where that does, closed or not.
+      const outdented = rest.trim() && /^[ \t]*/.exec(rest)[0].replace(/\t/g, "    ").length < fence.indent;
+      if (quotes >= fence.quotes && !outdented) {
+        code.push([start, end]);
+        const close = /^[ \t]*(`{3,}|~{3,})[ \t\r]*$/.exec(rest);
+        if (close && close[1][0] === fence.mark[0] && close[1].length >= fence.mark.length) fence = null;
+        continue;
+      }
+      fence = null;
+    }
+    if (comment) {
+      comment = !rest.includes("-->");
+      continue;
+    }
+    if (quotes !== depth) {
+      if (quotes > depth) para = false;
+      depth = quotes;
+      lists = [];
+    }
+    if (!rest.trim()) {
+      para = false;
+      continue;
+    }
+    const space = /^[ \t]*/.exec(rest)[0];
+    let indent = space.replace(/\t/g, "    ").length;
+    rest = rest.slice(space.length);
+    while (lists.length && indent < lists[lists.length - 1]) lists.pop();
+    if (indent - (lists[lists.length - 1] || 0) >= 4) {
+      if (!para) code.push([start, end]);
+      continue;
+    }
+    let item = false;
+    for (let m; (m = /^([-+*]|\d{1,9}[.)])([ \t]+|\r?$)/.exec(rest)); ) {
+      item = true;
+      indent += m[1].length + (m[2].length > 4 ? 1 : m[2].length || 1);
+      lists.push(indent);
+      rest = rest.slice(m[0].length);
+    }
+    if (item && /^\[[ xX]\][ \t]+\S/.test(rest)) tasks.push(end - rest.length + 1);
+    const open = /^(`{3,}(?=[^`]*$)|~{3,})/.exec(rest);
+    if (open) {
+      fence = { mark: open[1], quotes, indent: lists[lists.length - 1] || 0 };
+      code.push([start, end]);
+    } else if (rest.startsWith("<!--")) {
+      comment = !rest.includes("-->");
+    }
+    para = !!rest.trim() && !open && !/^(<!--|#{1,6}([ \t\r]|$)|([-*_=])([ \t]*\3)*[ \t\r]*$)/.test(rest);
+  }
+  return { code, tasks };
+};
+
+/** Every stretch of code, blocks and `spans`, where nothing is to be rewritten. */
+const codeRanges = (text) => {
+  const ranges = scanMarkdown(text).code;
+  // A span ends at a run of backticks as long as the one that opened it, within
+  // the same paragraph. Blocks are blanked first so their backticks don't count.
+  let plain = text;
+  for (const [from, to] of ranges) plain = plain.slice(0, from) + " ".repeat(to - from) + plain.slice(to);
+  for (const m of plain.matchAll(/(?<![\\`])(`+)(?!`)(?:(?!\n[ \t\r]*\n)[\s\S])*?(?<!`)\1(?!`)/g)) {
+    ranges.push([m.index, m.index + m[0].length]);
+  }
+  return ranges;
+};
+
+/** `[[target#heading|label]]`, also with the `\|` a table needs. */
+const WIKILINK = /(!?)\[\[((?:\\(?!\|)|[^\]|#^\\\n])+)(?:[#^](?:\\(?!\|)|[^\]|\\\n])*)?(?:\\?\|([^\]\n]*))?\]\]/g;
+
+/** A name as literal Markdown text, whatever characters are in it. */
+const escapeMd = (s) => String(s).trim().replace(/[\\`*_[\]<>|~&#!]/g, "\\$&");
+
+/** A link destination can't hold bare parentheses. */
+const mdHref = (href) => href.replace(/\(/g, "%28").replace(/\)/g, "%29");
+
 /**
  * Obsidian wikilinks mean nothing to Home Assistant's Markdown renderer. The server
  * resolves each target to the note behind it, and for generated notes to the entity,
  * device or area. In the panel every link opens its note; elsewhere links go to the
  * entity's dialog or the device or area page, and other notes open in the panel.
  */
-const renderWikilinks = (text, links, { inPanel, canBrowse }) =>
-  text
-    .replace(/!\[\[([^\]|]+)(?:\|([^\]]*))?\]\]/g, (_m, target, label) => {
+const renderWikilinks = (text, links, { inPanel, canBrowse, notePaths, missing }) => {
+  const code = codeRanges(text);
+  return text.replace(WIKILINK, (match, bang, rawTarget, label, at) => {
+    if (text[at - 1] === "\\" || code.some(([from, to]) => at >= from && at < to)) return match;
+    const target = rawTarget.trim();
+    if (!target) return match;
+    if (bang) {
       // An Obsidian Base only renders in Obsidian: say what's there instead.
-      const base = /^(.*?)\.base(?:#(.+))?$/.exec(target.trim());
+      const base = /^(.*?)\.base(?:#(.+))?$/.exec(match.slice(3, -2).split(/\\?\|/)[0].trim());
       if (base) {
         const name = base[2] || fileName(base[1]);
-        return `> *${name}* is an Obsidian view. Open this note in Obsidian to see it.`;
+        return `> *${escapeMd(name)}* is an Obsidian view. Open this note in Obsidian to see it.`;
       }
-      return `*${label || fileName(target)}*`;
-    })
-    .replace(/\[\[([^\]|#^]+)(?:[#^][^\]|]*)?(?:\|([^\]]*))?\]\]/g, (_m, target, label) => {
-      const shown = label || fileName(target);
-      const link = links?.[target.trim()];
-      let href = null;
-      if (link && inPanel) href = `#notes-vault-path=${encodeURIComponent(link.path)}`;
-      else if (link) href = haHref(link) || (canBrowse ? panelHref(link.path) : null);
-      return href ? `[${shown}](${href})` : `**${shown}**`;
-    });
+      return `*${escapeMd(label || fileName(target))}*`;
+    }
+    const shown = escapeMd(label || fileName(target));
+    let link = links?.[target];
+    // Links the server didn't resolve (in a template, say) may still name a note.
+    if (!link && notePaths?.has(target)) link = { path: notePaths.get(target) };
+    let href = null;
+    if (link && inPanel) href = `#notes-vault-path=${encodeURIComponent(link.path)}`;
+    else if (link) href = haHref(link) || (canBrowse ? panelHref(link.path) : null);
+    else if (canBrowse && notePaths) {
+      // Following a link to a note that doesn't exist yet creates it. Only once the
+      // note list is in, so an existing note is never mistaken for a missing one.
+      const path = `${target}.md`;
+      href = inPanel ? `#notes-vault-path=${encodeURIComponent(path)}` : panelHref(path);
+      missing?.add(mdHref(href));
+    }
+    return href ? `[${shown}](${mdHref(href)})` : `**${shown}**`;
+  });
+};
+
+/* -- Unsaved text ------------------------------------------------------------------ */
+
+/** Drafts left behind by closing or switching away, by note path. */
+const drafts = new Map();
+/** Saves on their way, by target, so a reload doesn't read the file before them. */
+const inflight = new Map();
+/** The notes on the page. */
+const liveNotes = new Set();
+let pendingSaves = 0;
+
+const track = (key, promise) => {
+  inflight.set(key, promise);
+  promise.finally(() => inflight.get(key) === promise && inflight.delete(key));
+};
+
+const dirty = (session) => !!session && session.draft !== session.base;
+
+/** Home Assistant's own toast. The note may be gone, so it's fired on the app. */
+const toast = (message) =>
+  document
+    .querySelector("home-assistant")
+    ?.dispatchEvent(new CustomEvent("hass-notification", { detail: { message }, bubbles: true, composed: true }));
+
+const keepDraft = (session) => {
+  if (!dirty(session)) return;
+  const { key, draft, base, mtime, exists, versionKept } = session;
+  drafts.set(key, { draft, base, mtime, exists, versionKept });
+  toast("Unsaved note kept. Open it again to continue.");
+  for (const note of liveNotes) note._draftsChanged(key);
+};
+
+window.addEventListener("beforeunload", (ev) => {
+  if (!pendingSaves && !drafts.size && ![...liveNotes].some((note) => dirty(note._state.session))) return;
+  ev.preventDefault();
+  ev.returnValue = "";
+});
+
+const MODE_KEY = "notes-vault-editor-mode";
+const MODES = ["formatted", "markdown"];
+const readMode = () => {
+  try {
+    const mode = localStorage.getItem(MODE_KEY);
+    return MODES.includes(mode) ? mode : "formatted";
+  } catch (err) {
+    return "formatted";
+  }
+};
+const saveMode = (mode) => {
+  if (!MODES.includes(mode)) return;
+  try {
+    localStorage.setItem(MODE_KEY, mode);
+  } catch (err) {
+    // Private mode: the choice just isn't remembered.
+  }
+};
+
+/* -- Reading view extras ----------------------------------------------------------- */
+
+const MDI_COPY = "M19,21H8V7H19M19,5H8A2,2 0 0,0 6,7V21A2,2 0 0,0 8,23H19A2,2 0 0,0 21,21V7A2,2 0 0,0 19,5M16,1H4A2,2 0 0,0 2,3V17H4V3H16V1Z";
+
+/** Styles for what's added inside ha-markdown's shadow root. */
+const MD_STYLE = `
+  .nv-code, td.nv-cell, th.nv-cell { position: relative; }
+  /* Room for the button, so it never covers the text. */
+  td.nv-cell, th.nv-cell { padding-inline-end: 32px; }
+  .nv-copy {
+    position: absolute; top: 2px; inset-inline-end: 2px; display: inline-flex; padding: 4px;
+    border: 1px solid var(--divider-color); border-radius: 4px; cursor: pointer; opacity: 0;
+    color: var(--secondary-text-color); background: var(--card-background-color, #fff);
+    user-select: none; -webkit-user-select: none;
+  }
+  .nv-code > .nv-copy { top: 8px; inset-inline-end: 8px; }
+  .nv-copy svg { width: 16px; height: 16px; fill: currentColor; background: none; color: inherit; }
+  .nv-code:hover > .nv-copy, .nv-cell:hover > .nv-copy, .nv-copy:focus-visible, .nv-copy.done { opacity: 1; }
+  @media (hover: none) {
+    .nv-copy { opacity: 0.7; }
+  }
+  input[type="checkbox"]:not([disabled]) { cursor: pointer; }
+  a.nv-missing { opacity: 0.7; }
+`;
+
+/** Copy with a fallback, since plain http has no navigator.clipboard. */
+const copyText = async (text, beside) => {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (err) {
+    // Refused: try the old way.
+  }
+  const area = document.createElement("textarea");
+  area.value = text;
+  area.setAttribute("readonly", "");
+  area.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+  // Next to the button: anything outside an open dialog can't take focus.
+  beside.parentNode.appendChild(area);
+  area.select();
+  let copied = false;
+  try {
+    copied = document.execCommand("copy");
+  } catch (err) {
+    copied = false;
+  }
+  area.remove();
+  beside.focus({ preventScroll: true });
+  return copied;
+};
+
+const copyButton = (label, getText, announce) => {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "nv-copy";
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  // An icon only: text here would end up in what the reader selects and copies.
+  const icon = (path) => `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="${path}"></path></svg>`;
+  button.innerHTML = icon(MDI_COPY);
+  button.addEventListener("click", async (ev) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (!(await copyText(getText(), button))) return;
+    button.classList.add("done");
+    button.innerHTML = icon(MDI_CHECK);
+    button.title = "Copied";
+    announce("Copied");
+    clearTimeout(button._reset);
+    button._reset = setTimeout(() => {
+      button.classList.remove("done");
+      button.innerHTML = icon(MDI_COPY);
+      button.title = label;
+      announce("");
+    }, 1500);
+  });
+  return button;
+};
+
+/**
+ * Add copy buttons and live checkboxes to rendered Markdown. Safe to run over and
+ * over: whatever is already done is left alone, so watching for re-renders can't
+ * loop. A structure it doesn't recognise just stays plain.
+ */
+const decorateMarkdown = (root, { source, missing, onTick, announce }) => {
+  const content = root.querySelector("ha-markdown-element");
+  if (!content) return;
+  if (!root.querySelector("style.nv-style")) {
+    const style = document.createElement("style");
+    style.className = "nv-style";
+    style.textContent = MD_STYLE;
+    root.appendChild(style);
+  }
+  for (const pre of content.querySelectorAll("pre")) {
+    if (pre.parentElement.classList.contains("nv-code")) continue;
+    const wrap = document.createElement("div");
+    wrap.className = "nv-code";
+    pre.replaceWith(wrap);
+    const code = () => (pre.querySelector("code") || pre).textContent.replace(/\n$/, "");
+    wrap.append(pre, copyButton("Copy code", code, announce));
+  }
+  for (const cell of content.querySelectorAll("td, th")) {
+    if (cell.querySelector(":scope > .nv-copy") || !cell.textContent.trim() || cell.closest('table[role="presentation"]')) continue;
+    cell.classList.add("nv-cell");
+    cell.appendChild(copyButton("Copy cell", () => cell.textContent.trim(), announce));
+  }
+  for (const link of content.querySelectorAll("a[href]")) {
+    if (missing.has(link.getAttribute("href"))) link.classList.add("nv-missing");
+  }
+
+  if (!onTick) return;
+  const boxes = () => [...content.querySelectorAll('input[type="checkbox"]')];
+  const found = boxes();
+  const note = source();
+  const { tasks } = scanMarkdown(note);
+  // Only when the boxes line up with the source, one for one and in the same
+  // state. Anything else and ticking could change the wrong line.
+  if (found.length !== tasks.length || found.some((box, i) => box.checked !== /x/i.test(note[tasks[i]]))) return;
+  for (const box of found) {
+    if (box.dataset.nv) continue;
+    box.dataset.nv = "1";
+    box.disabled = false;
+    box.setAttribute("aria-label", box.parentElement.textContent.trim().slice(0, 80) || "Task");
+    box.addEventListener("click", (ev) => ev.stopPropagation());
+    box.addEventListener("change", () => onTick(boxes().indexOf(box), box.checked));
+  }
+};
 
 const STYLE = `
   :host { display: block; }
@@ -131,8 +429,17 @@ const STYLE = `
     border-radius: var(--ha-border-radius-md, 8px);
     padding: 8px 12px;
   }
-  :host([variant="panel"]) .editor { min-height: 50vh; }
+  /* The toolbar sticks to the very top, over the padding of the panel's scroll area. */
+  :host([variant="panel"]) .editor { min-height: 50vh; --notes-vault-bar-top: -16px; }
   .status { color: var(--secondary-text-color); font-size: var(--ha-font-size-s, 12px); }
+  .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
+  .card-header.head { padding-block: 12px; }
+  .head .title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .head-actions, .head-row {
+    display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px;
+    font-family: var(--ha-font-family-body, inherit); font-size: var(--ha-font-size-m, 14px); letter-spacing: normal;
+  }
+  .live { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   [hidden] { display: none !important; }
   /* A long note is cut short in a card; the whole of it opens in a dialog. */
   .clamp { max-height: 18em; overflow: hidden; }
@@ -194,23 +501,26 @@ class NotesVaultNote extends HTMLElement {
     this.shadowRoot.addEventListener(
       "keydown",
       (ev) => {
-        if (!this._state.editing) return;
+        if (!this._state.session) return;
         if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) {
           ev.preventDefault();
           ev.stopPropagation();
-          this._save();
+          if (this._autosaves) this._done();
+          else this._save();
         } else if (ev.key === "Escape") {
           // The completion list closes first, and the panel has nothing to cancel.
           if (this._autosaves || this.shadowRoot.querySelector(".cm-tooltip-autocomplete")) return;
           // Close the editor, not the dialog around it.
           ev.preventDefault();
           ev.stopPropagation();
-          this._cancel();
+          if (!this._state.saving) this._cancel();
         }
       },
       true,
     );
     this.shadowRoot.addEventListener("click", (ev) => this._onClick(ev));
+    // Where a press started, to tell a click from the end of a text selection.
+    this.shadowRoot.addEventListener("pointerdown", (ev) => (this._press = [ev.clientX, ev.clientY]), true);
   }
 
   set hass(hass) {
@@ -227,17 +537,21 @@ class NotesVaultNote extends HTMLElement {
     return this.getAttribute("variant") || "card";
   }
 
-  /** The panel saves as you type, the way Obsidian does. Everywhere else has Save. */
+  /** An editor open in the panel saves as you type, the way Obsidian does. Everywhere else has Save. */
   get _autosaves() {
-    return this._variant === "panel" && !!this._state.canEdit;
+    return this._variant === "panel" && !!this._state.session;
+  }
+
+  /** What unsaved text is filed under: the same note from any variant. */
+  get _noteKey() {
+    return this._state.path || this._targetKey;
   }
 
   setTarget(target) {
     const key = JSON.stringify(target);
     if (key === this._targetKey) return;
-    // Anything typed into the note being left is saved on the way out.
-    if (this._autosaves && this._state.editing) this._autosave();
-    this._destroyEditor();
+    // Anything typed into the note being left is saved or kept on the way out.
+    this._leave();
     this._target = target;
     this._targetKey = key;
     this._state = { loading: true };
@@ -245,116 +559,328 @@ class NotesVaultNote extends HTMLElement {
     this._load();
   }
 
+  /** Let go of the open editor. Its text is saved (panel) or kept, never dropped. */
+  _leave() {
+    const session = this._state.session;
+    this._starting = null;
+    clearTimeout(this._timer);
+    this._destroyEditor();
+    if (!session) return;
+    this._state = { ...this._state, session: undefined };
+    if (this._variant === "panel") {
+      // Saved against the session's own target, whatever this element shows next.
+      track(session.targetKey, this._flush(session).then((ok) => ok || keepDraft(session)));
+    } else if (session.saving) {
+      track(session.targetKey, session.saving.then(() => keepDraft(session)));
+    } else {
+      keepDraft(session);
+    }
+  }
+
   connectedCallback() {
+    liveNotes.add(this);
     this._subscribe();
+    if (this._gone) {
+      this._gone = false;
+      this._load();
+    }
   }
 
   disconnectedCallback() {
-    if (this._autosaves && this._state.editing) this._autosave();
-    this._destroyEditor();
-    if (this._unsub) {
-      this._unsub.then((unsub) => unsub()).catch(() => {});
-      this._unsub = null;
-    }
+    // A move within the page disconnects and reconnects at once: nothing to do then.
+    queueMicrotask(() => {
+      if (this.isConnected || this._gone) return;
+      this._gone = true;
+      liveNotes.delete(this);
+      this._leave();
+      this._state = { loading: true };
+      this._clampObserver?.disconnect();
+      this._mdObserver?.disconnect();
+      if (this._unsub) {
+        this._unsub.then((unsub) => unsub()).catch(() => {});
+        this._unsub = null;
+      }
+    });
   }
 
   async _subscribe() {
     const hass = this.hass;
-    if (!hass || this._unsub) return;
+    if (!hass || this._unsub || this._subscribing) return;
+    this._subscribing = true;
     const info = await getInfo(hass);
+    this._subscribing = false;
     // Only administrators may subscribe to arbitrary events.
     if (!info.can_edit || !this.isConnected) return;
     this._unsub = hass.connection
       .subscribeEvents((ev) => {
-        if (!this._state.path || ev.data.path !== this._state.path || ev.data.source === "ui") return;
-        // An open editor with nothing unsaved follows the change. One with unsaved
-        // text keeps it, and the save that follows reports the conflict.
-        const idle = this._autosaves && !this._saving && this._state.draft === this._base;
-        if (!this._state.editing || idle) this._load();
+        if (!this._state.path || ev.data.path !== this._state.path) return;
+        // A reading view follows every change, other tabs' included. An open editor
+        // only follows changes made outside the UI, and only with nothing unsaved.
+        if (!this._state.session) this._refresh();
+        else if (ev.data.source !== "ui") this._follow();
       }, "notes_vault_updated")
       .catch(() => {});
   }
 
-  async _load() {
+  /** Read the note. `edit` asks the panel to open the editor on it. */
+  async _load({ edit = false, notice } = {}) {
     const hass = this.hass;
     const target = this._target;
     if (!hass || !target) return;
     try {
+      await inflight.get(this._targetKey);
       const info = await getInfo(hass);
       if (!info.loaded) {
         this._state = { unavailable: true };
-        setTimeout(() => this.isConnected && target === this._target && this._load(), 10000);
+        setTimeout(() => this.isConnected && target === this._target && this._load({ edit, notice }), 10000);
       } else {
         const result = await hass.callWS({ type: "notes_vault/get", ...target });
-        if (target !== this._target) return;
-        this._state = { ...result, canEdit: info.can_edit };
-        // The panel opens every note straight into the editor, and focuses one that
-        // doesn't exist yet, since that's one being created.
-        if (this._variant === "panel" && info.can_edit) {
-          this._edit({ focus: !result.exists });
+        if (target !== this._target || this._state.session) return;
+        this._state = { ...result, canEdit: info.can_edit, notice };
+        // Notes open for reading. The panel goes straight to the editor for one
+        // that doesn't exist yet, since that's one being created.
+        if (this._variant === "panel" && info.can_edit && (edit || !result.exists) && !drafts.has(this._noteKey)) {
+          await this._begin({ focus: !result.exists });
           return;
         }
       }
     } catch (err) {
+      if (target !== this._target || this._state.session) return;
       this._state = { error: err.message || String(err) };
     }
     this._render();
   }
 
-  async _save() {
-    const note = this._state.draft ?? "";
-    this._state = { ...this._state, saving: true, error: undefined };
-    this._render();
+  /** Redraw a reading view if the file is no longer what's on screen. */
+  async _refresh() {
+    const target = this._target;
+    const state = this._state;
+    const busy = () => this._ticks?.pending && this._ticks.target === target;
+    if (state.loading || busy()) return;
     try {
-      // The version being edited, so a save can't silently replace a change made
-      // meanwhile by an assistant, Obsidian or another tab.
-      const mtime = this._state.exists ? (this._state.mtime ?? null) : null;
-      const result = await this.hass.callWS({ type: "notes_vault/set", note, mtime, ...this._target });
+      const result = await this.hass.callWS({ type: "notes_vault/get", ...target });
+      if (target !== this._target || state !== this._state || state.session || busy()) return;
+      // Our own saves end up here too, and match what's already shown.
+      if (result.mtime === state.mtime && result.note === state.note && result.exists === state.exists) return;
+      this._state = { ...result, canEdit: state.canEdit, notice: state.notice };
+      this._render();
+    } catch (err) {
+      // Keep showing what there is.
+    }
+  }
+
+  /** Take a change made outside the UI into an editor with nothing unsaved. */
+  async _follow() {
+    const session = this._state.session;
+    const idle = () => session === this._state.session && !session.saving && !dirty(session);
+    if (!this._autosaves || !idle() || this._state.finishing) return;
+    let result;
+    try {
+      result = await this.hass.callWS({ type: "notes_vault/get", ...session.target });
+    } catch (err) {
+      return;
+    }
+    if (!idle() || result.mtime === session.mtime) return;
+    const text = result.note || result.template?.body || "";
+    Object.assign(session, { draft: text, base: text, mtime: result.mtime, exists: result.exists, conflict: false, error: undefined });
+    Object.assign(this._state, result, { templates: undefined });
+    this._editor?.setValue(text);
+    this._render();
+  }
+
+  /**
+   * Write a session's text to its own target. Resolves to the server's answer, or
+   * null on failure. Nothing here reads what the element is showing now.
+   */
+  _write(session) {
+    const note = session.draft;
+    // The version being edited, so a save can't silently replace a change made
+    // meanwhile by an assistant, Obsidian or another tab.
+    const mtime = session.exists ? (session.mtime ?? null) : null;
+    const message = { type: "notes_vault/set", note, mtime, ...session.target };
+    // The first save of an edit session keeps a copy of what it overwrites.
+    if (!session.versionKept) message.keep_version = true;
+    const hass = this.hass;
+    pendingSaves += 1;
+    const run = async () => {
+      try {
+        const result = await hass.callWS(message);
+        const created = !session.exists;
+        Object.assign(session, { base: note, mtime: result.mtime, exists: result.exists ?? true, versionKept: true, error: undefined });
+        this._saved(session, result, created);
+        return result;
+      } catch (err) {
+        session.conflict = err.code === "changed";
+        session.error = session.conflict ? CONFLICT : err.message || String(err);
+        if (session === this._state.session) this._render();
+        return null;
+      } finally {
+        pendingSaves -= 1;
+      }
+    };
+    session.saving = run().finally(() => {
+      session.saving = null;
+      this._setStatus();
+    });
+    this._setStatus();
+    return session.saving;
+  }
+
+  _saved(session, result, created) {
+    if (session === this._state.session) {
+      const { backlinks } = this._state;
+      Object.assign(this._state, result, { backlinks: result.backlinks ?? backlinks });
+      this.shadowRoot.querySelector("ha-alert.save-error")?.remove();
+      this._editor?.refreshLinks();
+    }
+    if (created && this._variant === "panel") {
+      // A note that has left the page can't reach the panel by bubbling.
+      if (this.isConnected) this._fire("notes-vault-changed", { path: result.path });
+      else window.dispatchEvent(new CustomEvent("notes-vault-tree"));
+    }
+  }
+
+  /** Save until nothing is left unsaved. False if a save failed. */
+  async _flush(session) {
+    for (;;) {
+      if (session.saving) await session.saving;
+      else if (session.conflict) return false;
+      else if (!dirty(session)) return true;
+      else if (!(await this._write(session))) return false;
+    }
+  }
+
+  /** The Save button, outside the panel. */
+  async _save() {
+    const session = this._state.session;
+    if (!session || session.saving) return;
+    this._state.saving = true;
+    session.error = undefined;
+    this._render();
+    const result = await this._write(session);
+    if (session !== this._state.session) {
+      if (result) this._fire("notes-vault-changed", { path: result.path });
+      return;
+    }
+    this._state.saving = false;
+    // Typing went on while it saved: stay, so that isn't lost.
+    if (result && !dirty(session)) {
       this._destroyEditor();
       this._state = { ...result, canEdit: this._state.canEdit };
-      this._fire("notes-vault-changed", { path: result.path });
-    } catch (err) {
-      this._state = { ...this._state, saving: false, error: err.message || String(err) };
     }
+    this._render();
+    if (result) this._fire("notes-vault-changed", { path: result.path });
+  }
+
+  /** The panel's Done button: get everything saved, then back to reading. */
+  async _done() {
+    const session = this._state.session;
+    if (!session || this._state.finishing) return;
+    const state = this._state;
+    state.finishing = true;
+    clearTimeout(this._timer);
+    this._setStatus();
+    let result = null;
+    try {
+      // Again if more was typed while the note was being read back.
+      do {
+        if (!(await this._flush(session))) break;
+        result = await this.hass.callWS({ type: "notes_vault/get", ...session.target });
+      } while (this._state === state && state.session === session && dirty(session));
+    } catch (err) {
+      session.error = err.message || String(err);
+      result = null;
+    }
+    if (this._state !== state || state.session !== session) return;
+    state.finishing = false;
+    if (!result || dirty(session)) {
+      this._render();
+      return;
+    }
+    clearTimeout(this._timer);
+    this._destroyEditor();
+    this._state = { ...result, canEdit: state.canEdit };
     this._render();
   }
 
   async _delete() {
     if (!this._state.confirmDelete) {
-      this._state = { ...this._state, confirmDelete: true };
+      this._state.confirmDelete = true;
       this._render();
       return;
     }
+    const state = this._state;
+    const { path, session } = state;
+    // No autosave may run alongside: it would bring the note back.
+    clearTimeout(this._timer);
+    state.deleting = true;
     try {
-      await this.hass.callWS({ type: "notes_vault/delete", path: this._state.path });
-      this._fire("notes-vault-changed", { path: this._state.path, deleted: true });
+      if (session?.saving) await session.saving;
+      await this.hass.callWS({ type: "notes_vault/delete", path });
+      if (this._state === state) state.session = undefined;
+      drafts.delete(path);
+      this._fire("notes-vault-changed", { path, deleted: true });
     } catch (err) {
-      this._state = { ...this._state, confirmDelete: false, error: err.message || String(err) };
+      Object.assign(state, { deleting: false, confirmDelete: false });
+      if (session) session.error = err.message || String(err);
+      else state.error = err.message || String(err);
       this._render();
     }
   }
 
-  async _edit({ focus = true } = {}) {
-    const starting = !this._state.note;
-    this._focusOnMount = focus;
-    this._state = { ...this._state, editing: true, draft: this._state.note || "", templates: undefined };
+  /** The Edit button. Reads the note again first, so it starts from what's on disk. */
+  async _edit() {
+    const target = this._target;
+    if (!this._state.canEdit || this._state.session || this._state.loading || this._starting === target) return;
+    this._starting = target;
+    try {
+      await inflight.get(this._targetKey);
+      const result = await this.hass.callWS({ type: "notes_vault/get", ...target });
+      if (this._starting !== target || target !== this._target || this._state.session) return;
+      this._state = { ...result, canEdit: this._state.canEdit };
+      if (drafts.has(this._noteKey)) this._resume();
+      else await this._begin({ focus: true });
+    } catch (err) {
+      if (target !== this._target) return;
+      this._state.notice = `Could not open the editor: ${err.message || err}`;
+      this._render();
+    } finally {
+      if (this._starting === target) this._starting = null;
+    }
+  }
+
+  /** Start an edit session on the note just read. */
+  async _begin({ focus = true } = {}) {
+    const state = this._state;
+    const target = this._target;
+    let draft = state.note || "";
+    let templates;
+    let templateName;
     // A new note on an entity, device or area starts from the template that fits it,
     // or the one it was pre-filled with, with the others on offer.
-    if (starting) {
-      const current = this._state.template;
+    if (!state.note) {
+      const current = state.template;
       try {
-        const result = await this.hass.callWS({ type: "notes_vault/template", ...this._target });
-        this._state.templates = result.templates;
+        const result = await this.hass.callWS({ type: "notes_vault/template", ...target });
+        templates = result.templates;
         const template = current || result.template;
-        this._state.templateName = template?.name ?? BLANK;
-        this._state.draft = template?.body ?? "";
+        templateName = template?.name ?? BLANK;
+        draft = template?.body ?? "";
       } catch (err) {
-        if (current) this._state.draft = current.body;
+        if (current) draft = current.body;
       }
+      if (this._state !== state || target !== this._target || state.session) return;
     }
+    Object.assign(state, { templates, templateName, notice: undefined });
     // What's on disk, or the template a new note starts from: nothing to save yet.
-    this._base = this._state.draft;
-    this._editor?.setValue(this._state.draft);
+    this._open({ draft, base: draft, mtime: state.mtime, exists: state.exists, versionKept: !state.exists }, focus);
+  }
+
+  _open(fields, focus) {
+    this._focusOnMount = focus;
+    this._state.session = { ...fields, target: this._target, targetKey: this._targetKey, key: this._noteKey, saving: null, conflict: false };
+    this._state.saving = false;
+    this._state.finishing = false;
     this._render();
     if (this._state.plain && focus) {
       // ha-form loads the text selector lazily; focus once it has rendered.
@@ -362,11 +888,87 @@ class NotesVaultNote extends HTMLElement {
     }
   }
 
+  /** Carry on with a kept draft, from the version it was based on so conflicts show. */
+  _resume() {
+    const key = this._noteKey;
+    const kept = drafts.get(key);
+    if (!kept || !this._state.canEdit || this._state.session) return;
+    drafts.delete(key);
+    this._open(kept, true);
+    for (const note of liveNotes) note._draftsChanged(key);
+    if (this._autosaves) this._changed(kept.draft);
+  }
+
+  _discard() {
+    const key = this._noteKey;
+    if (!this._state.confirmDiscard) {
+      this._state.confirmDiscard = true;
+      this._render();
+      return;
+    }
+    drafts.delete(key);
+    this._state.confirmDiscard = false;
+    this._render();
+    for (const note of liveNotes) note._draftsChanged(key);
+  }
+
+  _draftsChanged(key) {
+    if (this._noteKey === key && !this._state.session && !this._state.loading) this._render();
+  }
+
+  /** A checkbox ticked while reading. Saved one after another, in order. */
+  _tick(index, checked) {
+    const state = this._state;
+    if (!state.canEdit || !state.exists || state.session || !state.note) return;
+    const at = scanMarkdown(state.note).tasks[index];
+    if (at === undefined) return;
+    const note = state.note.slice(0, at) + (checked ? "x" : " ") + state.note.slice(at + 1);
+    state.note = note;
+    const target = this._target;
+    let job = this._ticks;
+    if (!job?.pending || job.target !== target || job.failed) {
+      job = this._ticks = { target, mtime: state.mtime ?? null, pending: 0, chain: Promise.resolve() };
+    }
+    const hass = this.hass;
+    job.pending += 1;
+    pendingSaves += 1;
+    job.chain = job.chain.then(async () => {
+      let problem;
+      try {
+        if (!job.failed) {
+          const result = await hass.callWS({ type: "notes_vault/set", note, mtime: job.mtime, ...target });
+          job.mtime = result.mtime;
+          if (target === this._target && !this._state.session) this._state.mtime = result.mtime;
+        }
+      } catch (err) {
+        job.failed = true;
+        problem =
+          err.code === "changed"
+            ? "This note changed elsewhere, so the tick was not saved. This is the latest version."
+            : `The tick was not saved: ${err.message || err}`;
+      }
+      job.pending -= 1;
+      pendingSaves -= 1;
+      if (!problem) {
+        // A change from elsewhere may have been skipped while ticks were queued.
+        if (!job.pending && !job.failed && target === this._target && !this._state.session) this._refresh();
+        return;
+      }
+      if (target === this._target && this.isConnected) {
+        // Not through _load: it would wait for this very chain.
+        inflight.delete(this._targetKey);
+        this._load({ notice: problem });
+      } else {
+        toast(problem);
+      }
+    });
+    track(this._targetKey, job.chain);
+  }
+
   /** Show the live-preview editor in its slot, creating it the first time. */
-  _mountEditor() {
+  _mountEditor(hadFocus) {
     const slot = this.shadowRoot.querySelector(".editor-slot");
     if (!slot) return;
-    const hadFocus = this._editor?.view.hasFocus;
     if (!this._editorHost) {
       const host = document.createElement("div");
       host.className = "editor";
@@ -390,11 +992,13 @@ class NotesVaultNote extends HTMLElement {
           this._editor = mod.createEditor({
             parent: host,
             root: this.shadowRoot,
-            doc: this._state.draft ?? "",
+            doc: this._state.session?.draft ?? "",
             resolveLink: (target) => this._resolveLink(target),
             listNotes: () => this._noteOptions(),
             onChange: (text) => this._changed(text),
             hint: "Start writing. Type [[ to link a note, an entity, a device or an area.",
+            mode: readMode(),
+            onModeChange: saveMode,
           });
           if (this._focusOnMount) this._editor.focus();
           this._focusOnMount = false;
@@ -416,81 +1020,55 @@ class NotesVaultNote extends HTMLElement {
   }
 
   _destroyEditor() {
-    clearTimeout(this._timer);
-    this._timer = null;
     this._editor?.destroy();
     this._editor = null;
     this._editorHost = null;
   }
 
   _changed(text) {
-    this._state.draft = text;
-    if (text !== this._base) this.shadowRoot.querySelector(".template-menu")?.remove();
-    if (!this._autosaves || this._state.conflict) return;
+    const state = this._state;
+    const session = state.session;
+    if (!session) return;
+    session.draft = text;
+    if (dirty(session)) this.shadowRoot.querySelector(".template-menu")?.remove();
+    if (state.confirmCancel) {
+      state.confirmCancel = false;
+      const cancel = this.shadowRoot.querySelector('[data-action="cancel"]');
+      if (cancel) cancel.textContent = "Cancel";
+    }
+    if (!this._autosaves || session.conflict || state.deleting) return;
     this._setStatus();
     clearTimeout(this._timer);
-    this._timer = setTimeout(() => this._autosave(), AUTOSAVE_MS);
-  }
-
-  /** Save the panel's note if it changed, without redrawing the editor. */
-  async _autosave() {
-    clearTimeout(this._timer);
-    this._timer = null;
-    if (this._saving) {
-      this._saveAgain = true;
-      return;
-    }
-    const draft = this._state.draft ?? "";
-    if (draft === this._base || this._state.conflict) return;
-    const target = this._target;
-    const mtime = this._state.exists ? (this._state.mtime ?? null) : null;
-    this._saving = true;
-    this._setStatus();
-    try {
-      const result = await this.hass.callWS({ type: "notes_vault/set", note: draft, mtime, ...target });
-      if (target !== this._target) return;
-      const created = !this._state.exists;
-      this._base = draft;
-      const { backlinks } = this._state;
-      Object.assign(this._state, result, { backlinks: result.backlinks ?? backlinks, draft: this._state.draft });
-      this._editor?.refreshLinks();
-      if (created) this._fire("notes-vault-changed", { path: result.path });
-    } catch (err) {
-      if (target !== this._target) return;
-      this._state.conflict = err.code === "changed";
-      this._state.error = this._state.conflict ? CONFLICT : err.message || String(err);
-      this._render();
-    } finally {
-      this._saving = false;
-      this._setStatus();
-      if (this._saveAgain) {
-        this._saveAgain = false;
-        this._autosave();
-      }
-    }
+    this._timer = setTimeout(() => state.session === session && !state.deleting && this._flush(session), AUTOSAVE_MS);
   }
 
   _setStatus() {
     const status = this.shadowRoot.querySelector(".status");
     if (status) status.textContent = this._statusText();
+    const done = this.shadowRoot.querySelector('[data-action="done"]');
+    if (done) done.toggleAttribute("disabled", !!this._state.finishing);
   }
 
   _statusText() {
-    if (this._saving) return "Saving…";
-    if (this._state.draft !== this._base) return "Unsaved";
-    return this._state.exists ? "Saved" : "";
+    const session = this._state.session;
+    if (!session) return "";
+    if (session.saving) return "Saving…";
+    if (dirty(session)) return "Unsaved";
+    return session.exists ? "Saved" : "";
   }
 
   /** Throw away what's unsaved and load the note as it is now. */
   _reload() {
+    clearTimeout(this._timer);
     this._destroyEditor();
     this._state = { loading: true };
     this._render();
-    this._load();
+    this._load({ edit: this._variant === "panel" });
   }
 
   /** Where a wikilink in the editor goes, and the name to show for it. */
   _resolveLink(target) {
+    if (!target) return null;
     const inPanel = this._variant === "panel";
     const known = this._state.links?.[target];
     const path = known?.path || this._notePaths?.get(target);
@@ -537,35 +1115,49 @@ class NotesVaultNote extends HTMLElement {
   }
 
   async _pickTemplate(name) {
-    this._state.templateName = name;
-    if (name === BLANK) {
-      this._state.draft = "";
-    } else {
-      const result = await this.hass.callWS({ type: "notes_vault/template", name, ...this._target });
-      this._state.draft = result.template?.body ?? "";
+    const state = this._state;
+    const session = state.session;
+    if (!session) return;
+    let body = "";
+    if (name !== BLANK) {
+      const result = await this.hass.callWS({ type: "notes_vault/template", name, ...session.target });
+      body = result.template?.body ?? "";
     }
+    // Typed into while the template was fetched: leave the text alone.
+    if (this._state !== state || state.session !== session || dirty(session)) return;
+    state.templateName = name;
     // Another template is still an untouched note, not something to save.
-    this._base = this._state.draft;
-    this._editor?.setValue(this._state.draft);
+    session.draft = session.base = body;
+    this._editor?.setValue(body);
     this._render();
   }
 
   _cancel() {
-    if (this._target.path && !this._state.exists) {
-      // Nothing to go back to: the note was never saved.
-      this._fire("notes-vault-changed", { path: this._state.path, deleted: true });
+    const state = this._state;
+    if (dirty(state.session) && !state.confirmCancel) {
+      state.confirmCancel = true;
+      const cancel = this.shadowRoot.querySelector('[data-action="cancel"]');
+      if (cancel) cancel.textContent = "Discard changes";
       return;
     }
     this._destroyEditor();
+    if (this._target.path && !state.exists) {
+      // Nothing to go back to: the note was never saved.
+      state.session = undefined;
+      this._fire("notes-vault-changed", { path: state.path, deleted: true });
+      return;
+    }
     this._state = {
-      ...this._state,
-      editing: false,
-      draft: undefined,
-      error: undefined,
+      ...state,
+      session: undefined,
+      saving: false,
+      confirmCancel: false,
       templates: undefined,
       templateName: undefined,
     };
     this._render();
+    // Changes made elsewhere while the editor was open weren't followed.
+    this._refresh();
   }
 
   _rename() {
@@ -586,13 +1178,19 @@ class NotesVaultNote extends HTMLElement {
   }
 
   _onClick(ev) {
-    const anchor = ev.composedPath().find((el) => el.tagName === "A");
+    const path = ev.composedPath();
+    const anchor = path.find((el) => el.tagName === "A");
     const href = anchor?.getAttribute("href") || "";
-    const action = ev.composedPath().find((el) => el.dataset?.action)?.dataset.action;
-    const open = ev.composedPath().find((el) => el.dataset?.open)?.dataset.open;
-    const clamped = !anchor && ev.composedPath().some((el) => el.classList?.contains("clamped"));
+    const control = path.find((el) => el.dataset?.action);
+    const action = control && !control.hasAttribute("disabled") ? control.dataset.action : null;
+    const open = path.find((el) => el.dataset?.open)?.dataset.open;
+    const clamped = !anchor && path.some((el) => el.classList?.contains("clamped"));
     if (clamped) {
-      this._showAll();
+      // Not on a checkbox or button, nor at the end of dragging a selection.
+      const interactive = path.some((el) => ["INPUT", "BUTTON", "HA-BUTTON"].includes(el.tagName));
+      const dragged = this._press && Math.hypot(ev.clientX - this._press[0], ev.clientY - this._press[1]) > 5;
+      const selection = this.shadowRoot.getSelection?.() ?? window.getSelection?.();
+      if (!interactive && !dragged && (!selection || selection.isCollapsed)) this._showAll();
     } else if (href.startsWith("#notes-vault-entity=")) {
       ev.preventDefault();
       ev.stopPropagation();
@@ -620,7 +1218,7 @@ class NotesVaultNote extends HTMLElement {
    */
   _templateMenu() {
     const s = this._state;
-    if (!s.editing || !s.templates?.length || s.draft !== this._base) return "";
+    if (!s.session || !s.templates?.length || dirty(s.session)) return "";
     if (!customElements.get("ha-dropdown")) return "";
     const items = [...s.templates, BLANK]
       .map(
@@ -642,6 +1240,9 @@ class NotesVaultNote extends HTMLElement {
       box.classList.toggle("clamped", over);
       const button = this.shadowRoot.querySelector('[data-action="showAll"]');
       if (button) button.hidden = !over;
+      // A bar holding only that button goes with it.
+      const bar = this.shadowRoot.querySelector("[data-only-show]");
+      if (bar) bar.hidden = !over;
     };
     // ha-markdown renders asynchronously, and images change the height later.
     this._clampObserver = new ResizeObserver(check);
@@ -696,14 +1297,50 @@ class NotesVaultNote extends HTMLElement {
     return `<ha-button size="s" appearance="${appearance}" ${variant ? `variant="${variant}"` : ""} data-action="${action}" ${disabled ? "disabled" : ""}>${escapeHtml(label)}</ha-button>`;
   }
 
+  /** The buttons at the top of the note: Edit while reading, the way out while editing. */
+  _headActions() {
+    const s = this._state;
+    if (s.loading || !s.canEdit) return "";
+    if (s.session) {
+      if (this._autosaves) {
+        return (
+          `<span class="status">${escapeHtml(this._statusText())}</span>` +
+          this._button("done", "Done", { appearance: "filled", disabled: s.finishing })
+        );
+      }
+      return (
+        this._button("cancel", s.confirmCancel ? "Discard changes" : "Cancel", { disabled: s.saving }) +
+        this._button("save", s.saving ? "Saving…" : "Save", { appearance: "filled", disabled: s.saving })
+      );
+    }
+    if (s.error) return "";
+    const hasText = s.note || (this._variant === "panel" && s.template?.body);
+    return this._button("edit", hasText ? "Edit" : "Add note");
+  }
+
+  /** Messages above the note: a failed tick, or a draft left behind. */
+  _notices() {
+    const s = this._state;
+    let html = s.notice ? `<ha-alert alert-type="warning">${escapeHtml(s.notice)}</ha-alert>` : "";
+    if (!s.loading && !s.session && s.canEdit && drafts.has(this._noteKey)) {
+      const button = (action, label) => `<ha-button slot="action" size="s" appearance="plain" data-action="${action}">${label}</ha-button>`;
+      html += `<ha-alert alert-type="info">You have an unsaved draft of this note.${button("resume", "Resume")}${button("discard", s.confirmDiscard ? "Discard for good" : "Discard")}</ha-alert>`;
+    }
+    return html;
+  }
+
   _render() {
     const s = this._state;
+    const hadFocus = this._editor?.view.hasFocus;
+    this._clampObserver?.disconnect();
+    this._mdObserver?.disconnect();
     if (s.unavailable) {
       this.shadowRoot.innerHTML = "";
       return;
     }
     const variant = this._variant;
     const inPanel = variant === "panel";
+    const session = s.session;
     const title = inPanel
       ? s.frontmatter?.name || fileName(s.path || this._target?.path) || "Notes"
       : this.getAttribute("heading") || "Notes";
@@ -711,11 +1348,13 @@ class NotesVaultNote extends HTMLElement {
     let body;
     if (s.loading) {
       body = `<ha-spinner size="small"></ha-spinner>`;
-    } else if (s.editing) {
+    } else if (session) {
       const form = s.plain ? `<ha-form></ha-form>` : "";
       const editor = s.plain ? "" : `<div class="editor-slot"></div>`;
-      const reload = s.conflict ? `<ha-button slot="action" size="s" data-action="reload">Load the new version</ha-button>` : "";
-      const error = s.error ? `<ha-alert alert-type="${s.conflict ? "warning" : "error"}">${escapeHtml(s.error)}${reload}</ha-alert>` : "";
+      const reload = session.conflict ? `<ha-button slot="action" size="s" data-action="reload">Load the new version</ha-button>` : "";
+      const error = session.error
+        ? `<ha-alert class="save-error" alert-type="${session.conflict ? "warning" : "error"}">${escapeHtml(session.error)}${reload}</ha-alert>`
+        : "";
       body = `${form}${editor}${error}`;
     } else if (s.error) {
       body = `<ha-alert alert-type="error">${escapeHtml(s.error)}</ha-alert>`;
@@ -725,18 +1364,13 @@ class NotesVaultNote extends HTMLElement {
     } else {
       body = `<span class="empty">No notes yet.</span>`;
     }
-    const showPath = s.path && (inPanel || s.editing || s.note);
+    const showPath = s.path && (inPanel || session || s.note);
     const path = showPath ? `<span class="path">${escapeHtml(s.path)}</span>` : "";
 
-    let actions = "";
+    const extra = [];
+    let onlyShowAll = false;
     const menu = this._templateMenu();
-    if (s.editing && !this._autosaves) {
-      actions =
-        (menu ? `${menu}<span class="spacer"></span>` : "") +
-        this._button("cancel", "Cancel", { disabled: s.saving }) +
-        this._button("save", s.saving ? "Saving…" : "Save", { appearance: "filled", disabled: s.saving });
-    } else if (!s.loading && (!s.error || s.editing) && s.canEdit) {
-      const extra = [];
+    if (!s.loading && (!s.error || session) && s.canEdit) {
       if (inPanel && s.ha) {
         const label = { entity: "Show entity", device: "Go to device", area: "Go to area", integration: "Go to integration" }[s.ha.type];
         extra.push(this._button("openInHa", label));
@@ -752,30 +1386,34 @@ class NotesVaultNote extends HTMLElement {
           }),
         );
       }
-      const hasText = s.note || (inPanel && s.template?.body);
       if (menu) extra.push(menu);
       // Shown once the note turns out not to fit (see _clamp).
-      if (!s.editing && (variant === "card" || variant === "inline")) {
+      if (!session && (variant === "card" || variant === "inline")) {
+        onlyShowAll = !extra.length;
         extra.push(this._button("showAll", "Show all").replace("<ha-button", "<ha-button hidden"));
       }
-      const end = this._autosaves
-        ? `<span class="status">${escapeHtml(this._statusText())}</span>`
-        : this._button("edit", hasText ? "Edit" : "Add note");
-      actions = extra.join("") + `<span class="spacer"></span>` + end;
     }
+    const actions = extra.join("");
+    const only = onlyShowAll ? " data-only-show hidden" : "";
 
-    const content = `<div class="body">${path}${body}</div>`;
+    const head = this._headActions();
+    const headActions = head ? `<span class="head-actions">${head}</span>` : "";
+    const titled = (attrs) =>
+      `<div ${attrs}><span class="title" role="heading" aria-level="2">${escapeHtml(title)}</span>${headActions}</div>`;
+
+    const content = `<div class="body">${this._notices()}${path}${body}</div>`;
     // On Home Assistant's own pages the cards around it are outlined whatever the
     // theme says; a dashboard card follows the theme like any other.
     const outlined = this.hasAttribute("outlined") ? " outlined" : "";
     const card = `
-      <ha-card${outlined} header="${escapeHtml(title)}">
+      <ha-card${outlined}>
+        ${titled('class="card-header head"')}
         <div class="card-content">${content}</div>
-        ${actions ? `<div class="card-actions">${actions}</div>` : ""}
+        ${actions ? `<div class="card-actions"${only}>${actions}</div>` : ""}
       </ha-card>`;
 
     let backlinks = "";
-    if (inPanel && s.backlinks?.length && (!s.editing || this._autosaves)) {
+    if (inPanel && s.backlinks?.length) {
       backlinks = `
         <ha-card header="Linked mentions">
           <div class="rows">${s.backlinks
@@ -790,27 +1428,35 @@ class NotesVaultNote extends HTMLElement {
         </ha-card>`;
     }
 
-    this._clampObserver?.disconnect();
-    this.shadowRoot.innerHTML =
+    const bottom = actions ? `<div class="actions"${only}>${actions}</div>` : "";
+    const markup =
       variant === "dialog"
-        ? `<style>${STYLE}</style><div class="dialog-body">${content}${actions ? `<div class="actions">${actions}</div>` : ""}</div>`
+        ? `<div class="dialog-body">${headActions ? `<div class="head-row">${head}</div>` : ""}${content}${bottom}</div>`
         : variant === "inline"
-        ? `<style>${STYLE}</style>
-           <ha-expansion-panel outlined expanded header="${escapeHtml(title)}">
-             <div class="panel-body">${content}${actions ? `<div class="actions">${actions}</div>` : ""}</div>
+        ? `<ha-expansion-panel outlined expanded header="${escapeHtml(title)}">
+             ${titled('slot="header" class="head"')}
+             <div class="panel-body">${content}${bottom}</div>
            </ha-expansion-panel>`
-        : `<style>${STYLE}</style>${card}${backlinks}`;
+        : `${card}${backlinks}`;
+    this.shadowRoot.innerHTML = `<style>${STYLE}</style>${markup}<span class="live" role="status"></span>`;
 
-    const md = this.shadowRoot.querySelector("ha-markdown");
-    if (md) {
-      md.hass = this.hass;
-      // The panel shows a note as it is on disk, so an untouched template shows too.
-      const text = s.note || (inPanel ? s.template?.body : "") || "";
-      md.content = renderWikilinks(text, s.links, { inPanel, canBrowse: s.canEdit });
-      this._clamp();
+    // In the expansion panel's header the buttons must not also fold the panel,
+    // which listens for clicks and keys on everything slotted there.
+    const inHeader = this.shadowRoot.querySelector("ha-expansion-panel .head-actions");
+    if (inHeader) {
+      inHeader.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this._onClick(ev);
+      });
+      inHeader.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") ev.stopPropagation();
+      });
     }
 
-    if (s.editing && !s.plain) this._mountEditor();
+    const md = this.shadowRoot.querySelector("ha-markdown");
+    if (md) this._renderMarkdown(md);
+
+    if (session && !s.plain) this._mountEditor(hadFocus);
     this.shadowRoot
       .querySelector(".template-menu")
       ?.addEventListener("wa-select", (ev) => this._pickTemplate(ev.detail.item.value));
@@ -819,15 +1465,70 @@ class NotesVaultNote extends HTMLElement {
     if (form) {
       form.hass = this.hass;
       form.schema = [NOTE_FIELD];
-      form.data = { note: s.draft ?? "" };
+      form.data = { note: session?.draft ?? "" };
       form.disabled = !!s.saving;
       form.computeLabel = () => "";
       form.computeHelper = (field) =>
         field.name === "note" ? "Markdown. Link with [[light.kitchen]] or [[Device name]]." : "";
       form.addEventListener("value-changed", (ev) => {
         this._changed(ev.detail.value.note ?? "");
-        form.data = { note: this._state.draft };
+        form.data = { note: this._state.session?.draft ?? "" };
       });
+    }
+  }
+
+  _renderMarkdown(md) {
+    const s = this._state;
+    const inPanel = this._variant === "panel";
+    md.hass = this.hass;
+    // The panel shows a note as it is on disk, so an untouched template shows too.
+    // Read each time: ticking a task changes the note without redrawing.
+    const source = () => s.note || (inPanel ? s.template?.body : "") || "";
+    const missing = new Set();
+    const content = () =>
+      renderWikilinks(source(), s.links, { inPanel, canBrowse: s.canEdit, notePaths: s.canEdit ? this._notePaths : null, missing });
+    md.content = content();
+    // The note list tells a missing note from one the server didn't resolve.
+    if (s.canEdit && source().includes("[[")) {
+      this._noteOptions().then(() => {
+        if (!md.isConnected) return;
+        const next = content();
+        if (next !== md.content) md.content = next;
+      });
+    }
+    this._clamp();
+
+    const options = {
+      // The note as it is now: ticking changes it without redrawing.
+      source: () => s.note,
+      missing,
+      onTick: s.canEdit && s.exists && s.note ? (index, checked) => this._tick(index, checked) : null,
+      announce: (message) => {
+        const live = this.shadowRoot.querySelector(".live");
+        if (live) live.textContent = message;
+      },
+    };
+    const run = () => {
+      try {
+        decorateMarkdown(md.shadowRoot, options);
+      } catch (err) {
+        console.warn("Notes Vault could not decorate a note", err);
+      }
+    };
+    // ha-markdown renders in its own shadow root, later, and may render again.
+    const watch = () => {
+      if (!md.isConnected || !md.shadowRoot) return false;
+      this._mdObserver?.disconnect();
+      this._mdObserver = new MutationObserver(run);
+      this._mdObserver.observe(md.shadowRoot, { childList: true, subtree: true });
+      run();
+      return true;
+    };
+    if (!watch()) {
+      customElements
+        .whenDefined("ha-markdown")
+        .then(() => md.updateComplete)
+        .then(watch);
     }
   }
 }
@@ -898,6 +1599,7 @@ class NotesVaultPanel extends HTMLElement {
       this._expanded = new Set();
     }
     this._onLocation = () => this._syncFromUrl();
+    this._onSaved = () => this._hass && this._loadTree();
   }
 
   set hass(hass) {
@@ -929,11 +1631,13 @@ class NotesVaultPanel extends HTMLElement {
   connectedCallback() {
     window.addEventListener("location-changed", this._onLocation);
     window.addEventListener("popstate", this._onLocation);
+    window.addEventListener("notes-vault-tree", this._onSaved);
   }
 
   disconnectedCallback() {
     window.removeEventListener("location-changed", this._onLocation);
     window.removeEventListener("popstate", this._onLocation);
+    window.removeEventListener("notes-vault-tree", this._onSaved);
   }
 
   _init() {

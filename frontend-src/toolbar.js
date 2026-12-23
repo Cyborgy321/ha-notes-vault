@@ -1,0 +1,177 @@
+/*
+ * The bar above the editor: formatting buttons, and the switch between the
+ * formatted view and plain Markdown. Buttons carry no data-action, which the
+ * note element's own click handling would pick up.
+ */
+
+import { redo, undo } from "@codemirror/commands";
+import * as commands from "./commands.js";
+
+/** [id, label, mdi icon, command, shortcut key, whether it shows as pressed] */
+const BUTTONS = [
+  ["undo", "Undo", "undo", undo],
+  ["redo", "Redo", "redo", redo],
+  ["heading", "Heading", "format-header-pound", commands.cycleHeading, null, true],
+  ["bold", "Bold", "format-bold", commands.toggleBold, "B", true],
+  ["italic", "Italic", "format-italic", commands.toggleItalic, "I", true],
+  ["strike", "Strikethrough", "format-strikethrough", commands.toggleStrike, null, true],
+  ["code", "Inline code", "code-tags", commands.toggleCode, null, true],
+  ["bullet", "Bullet list", "format-list-bulleted", commands.toggleBullet, null, true],
+  ["ordered", "Numbered list", "format-list-numbered", commands.toggleOrdered, null, true],
+  ["task", "Task list", "format-list-checks", commands.toggleTask, null, true],
+  ["quote", "Quote", "format-quote-close", commands.toggleQuote, null, true],
+  ["codeblock", "Code block", "code-braces-box", commands.toggleCodeBlock],
+  ["link", "Link", "link-variant", commands.insertLink, "K"],
+  ["note", "Link a note", "file-link-outline", commands.insertNoteLink],
+  ["table", "Table", "table-plus", commands.insertTable],
+  ["divider", "Divider", "minus", commands.insertDivider],
+];
+
+const MODES = [
+  ["formatted", "Formatted"],
+  ["markdown", "Markdown"],
+];
+
+const CSS = `
+  .cm-np-bar {
+    position: sticky; top: var(--notes-vault-bar-top, 0px); z-index: 3; cursor: default;
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 8px;
+    padding: 4px 0; margin-bottom: 8px;
+    border-bottom: 1px solid var(--divider-color);
+    background: var(--card-background-color, var(--primary-background-color));
+  }
+  .cm-np-tools {
+    display: flex; flex: 1 1 280px; min-width: 0; gap: 2px;
+    overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin;
+  }
+  .cm-np-tools[hidden] { display: none; }
+  .cm-np-bar button {
+    flex: none; font: inherit; cursor: pointer; border: 0; background: transparent;
+    color: var(--primary-text-color); -webkit-tap-highlight-color: transparent;
+    touch-action: manipulation;
+  }
+  .cm-np-tools button {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 32px; height: 32px; padding: 0; border-radius: 6px; --mdc-icon-size: 20px;
+  }
+  .cm-np-tools button:hover { background: var(--secondary-background-color); }
+  .cm-np-tools button[aria-pressed="true"] {
+    color: var(--primary-color);
+    background: rgba(var(--rgb-primary-color, 3, 169, 244), 0.16);
+  }
+  .cm-np-bar button:focus-visible { outline: 2px solid var(--primary-color); outline-offset: -2px; }
+  .cm-np-modes {
+    display: inline-flex; flex: none; overflow: hidden;
+    border: 1px solid var(--divider-color); border-radius: 8px;
+  }
+  .cm-np-modes button { min-height: 28px; padding: 0 10px; font-size: var(--ha-font-size-s, 12px); }
+  .cm-np-modes button[aria-pressed="true"] {
+    background: var(--primary-color); color: var(--text-primary-color, white);
+  }
+  @media (pointer: coarse) {
+    .cm-np-tools button { width: 42px; height: 42px; }
+    .cm-np-modes button { min-height: 40px; padding: 0 14px; }
+  }
+`;
+
+const button = (label, title) => {
+  const el = document.createElement("button");
+  el.type = "button";
+  el.title = title;
+  el.setAttribute("aria-label", label);
+  return el;
+};
+
+/**
+ * Builds the bar into `parent`. `getView()` is the editor the buttons act on and
+ * `onMode(mode)` fires when the switch is used.
+ */
+export function createToolbar({ parent, getView, onMode }) {
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+  const bar = document.createElement("div");
+  bar.className = "cm-np-bar";
+  const style = document.createElement("style");
+  style.textContent = CSS;
+  const tools = document.createElement("div");
+  tools.className = "cm-np-tools";
+  tools.setAttribute("role", "toolbar");
+  tools.setAttribute("aria-label", "Formatting");
+  const modes = document.createElement("div");
+  modes.className = "cm-np-modes";
+  modes.setAttribute("role", "group");
+  modes.setAttribute("aria-label", "Editor mode");
+
+  // A press must not take focus from the text, or a phone's keyboard closes.
+  // Only the mouse event: touch scrolling of the row is left alone.
+  bar.addEventListener("mousedown", (ev) => ev.preventDefault());
+
+  const buttons = BUTTONS.map(([id, label, icon, command, key, toggle], i) => {
+    const el = button(label, key ? `${label} (${mac ? "Cmd" : "Ctrl"}+${key})` : label);
+    el.dataset.format = id;
+    el.tabIndex = i ? -1 : 0;
+    if (toggle) el.setAttribute("aria-pressed", "false");
+    el.innerHTML = `<ha-icon icon="mdi:${icon}"></ha-icon>`;
+    el.addEventListener("click", () => {
+      const view = getView();
+      command(view);
+      view.focus();
+    });
+    tools.append(el);
+    return el;
+  });
+
+  // One tab stop for the row; the arrow keys move along it.
+  const rove = (to) => buttons.forEach((el) => (el.tabIndex = el === to ? 0 : -1));
+  tools.addEventListener("focusin", (ev) => rove(ev.target.closest("button")));
+  tools.addEventListener("keydown", (ev) => {
+    const at = buttons.indexOf(ev.target.closest("button"));
+    const to = {
+      ArrowLeft: at - 1,
+      ArrowRight: at + 1,
+      Home: 0,
+      End: buttons.length - 1,
+    }[ev.key];
+    if (to === undefined || at < 0) return;
+    ev.preventDefault();
+    const next = buttons[(to + buttons.length) % buttons.length];
+    rove(next);
+    next.focus();
+  });
+
+  const switches = MODES.map(([mode, label]) => {
+    const el = button(label, mode === "formatted" ? "Formatted view" : "Markdown source");
+    el.textContent = label;
+    el.dataset.mode = mode;
+    el.addEventListener("click", () => onMode(mode));
+    modes.append(el);
+    return el;
+  });
+
+  bar.append(tools, modes);
+  parent.append(style, bar);
+
+  return {
+    dom: bar,
+    setMode(mode) {
+      tools.hidden = mode !== "formatted";
+      for (const el of switches) el.setAttribute("aria-pressed", String(el.dataset.mode === mode));
+    },
+    /** Light up the buttons that apply where the cursor is. */
+    update(state) {
+      if (tools.hidden) return;
+      const on = commands.activeFormats(state);
+      for (const el of buttons) {
+        const id = el.dataset.format;
+        if (el.hasAttribute("aria-pressed")) el.setAttribute("aria-pressed", String(!!on[id]));
+        if (id === "heading") {
+          const icon = on.heading && on.heading <= 3 ? `format-header-${on.heading}` : "format-header-pound";
+          el.firstChild.setAttribute("icon", `mdi:${icon}`);
+        }
+      }
+    },
+    destroy() {
+      style.remove();
+      bar.remove();
+    },
+  };
+}

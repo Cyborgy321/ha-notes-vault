@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import suppress
 from pathlib import Path
 
 from homeassistant.components import frontend, panel_custom
@@ -35,8 +36,12 @@ FRONTEND_DIR = Path(__file__).parent / "frontend"
 
 
 def _script_url() -> str:
-    # The mtime busts the browser cache whenever an update ships a new script.
-    version = int((FRONTEND_DIR / FRONTEND_SCRIPT).stat().st_mtime)
+    # The mtime busts the browser cache whenever an update ships a new script. The
+    # panel imports editor.js with the same query, so a change to either counts.
+    mtimes = [(FRONTEND_DIR / FRONTEND_SCRIPT).stat().st_mtime]
+    with suppress(FileNotFoundError):
+        mtimes.append((FRONTEND_DIR / "editor.js").stat().st_mtime)
+    version = int(max(mtimes))
     return f"{FRONTEND_URL}/{FRONTEND_SCRIPT}?v={version}"
 
 
