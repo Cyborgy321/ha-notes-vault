@@ -118,9 +118,10 @@ The assistant needs a Home Assistant MCP server that can call actions with respo
 | `search` | Find notes containing every word of a query |
 | `get_template` / `list_templates` | The template that fits something, or all of them |
 | `read_file` / `write_file` / `delete_file` / `list_files` | Any file in the vault |
+| `add_image` / `get_image` | Add a picture, or get a temporary address to view one |
 | `sync` | Regenerate the notes now |
 
-`get_note`, `get_template` and `list_templates` work for every user; the rest need an administrator. Every write fires a `notes_vault_updated` event, so you can automate on an assistant writing something.
+`get_note`, `get_template` and `list_templates` work for every user; the rest need an administrator. Every write to a note or file fires a `notes_vault_updated` event, so you can automate on an assistant writing something.
 
 For an assistant without skills, the gist of it fits in its instructions:
 

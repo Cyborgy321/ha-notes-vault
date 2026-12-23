@@ -118,4 +118,27 @@ search:
       selector:
         text:
 
+add_image:
+  fields:
+    url:
+      example: "https://example.com/fuse-box.jpg"
+      selector:
+        text:
+    data:
+      selector:
+        text:
+          multiline: true
+    name:
+      example: "Fuse box"
+      selector:
+        text:
+
+get_image:
+  fields:
+    name:
+      required: true
+      example: "fuse-box-1a2b3c4d5e.jpg"
+      selector:
+        text:
+
 sync:

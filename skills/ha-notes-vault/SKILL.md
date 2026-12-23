@@ -40,6 +40,8 @@ Don't write current state (it's stale in a minute and Home Assistant already has
 | `delete_file` | Delete a file or folder | yes |
 | `get_template` | Get a template filled in for an entity, device or area, best fit or by `template` name | no |
 | `list_templates` | List templates and what they apply to | no |
+| `add_image` | Store a picture from a `url`, or Base64 `data`; optional `name`. Returns the `link` to put in a note | yes |
+| `get_image` | Get a temporary address to view a picture, by `name` or by its link in a note | yes |
 | `sync` | Rescan the vault and regenerate notes now | yes |
 
 Target fields (`entity_id`, `device_id`, `area_id`) are mutually exclusive; pass exactly one. `device_id` is the device registry ID (32 hex characters), never the device's name: if you only have the name, `search` for it and take `device_id` from the frontmatter of its note, or get it from the entity registry. `area_id` is the area's ID (`living_room`), not its display name. Paths are relative to the vault root and include `.md`.
@@ -95,6 +97,17 @@ Link with wikilinks, the way the user does. Bare names resolve: `[[light.kitchen
 
 `![[pump-1a2b3c4d5e.png]]` is a picture the user added in Home Assistant. Keep it when you rewrite a note: a picture no note uses is deleted after 5 days.
 
+**To look at a picture,** call `get_image` with its name. The answer has a `url` that needs no login and works for 5 minutes; download it to a file and open that with your image viewing tool. If the `url` can't be reached from where you are, or is empty, put `path` after the address you use for Home Assistant. If you can't open addresses at all, say you can't see the picture instead of guessing what it shows. Don't write the address in a note: it stops working.
+
+**To add one,** call `add_image` with a `url` Home Assistant can reach, and a `name` that says what it shows. Then put the `link` it returns in the note yourself, with `set_note` and `append: true`: adding a picture doesn't put it in any note. Use Base64 `data` only for small pictures, well under 3 MB: Home Assistant drops the connection on bigger messages. With an administrator's access token you can also send a file from disk, and get back its `name`:
+
+```bash
+curl -s -X POST "$HA_URL/api/notes_vault/images?name=fuse-box.jpg" \
+  -H "Authorization: Bearer $HA_TOKEN" --data-binary @fuse-box.jpg
+```
+
+Never add a picture that shows a password, code, key or QR code for one.
+
 ## The vault layout
 
 ```
@@ -139,4 +152,4 @@ ha_template:
 
 Only `get_note`, `get_template` and `list_templates` work for non-admin users. Everything else fails with an authorization error for them; tell the user their token needs an administrator.
 
-Every write fires a `notes_vault_updated` event with the `path`, the `source` and, for generated notes, the `entity_id`, `device_id` or `area_id`. The user may have automations on it, so don't write in a loop.
+Every write to a note or file fires a `notes_vault_updated` event with the `path`, the `source` and, for generated notes, the `entity_id`, `device_id` or `area_id`. The user may have automations on it, so don't write in a loop.

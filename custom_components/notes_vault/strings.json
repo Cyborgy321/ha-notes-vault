@@ -172,6 +172,34 @@
         }
       }
     },
+    "add_image": {
+      "name": "Add picture",
+      "description": "Stores a picture in the vault, from a web address or from Base64 data, and returns the link that shows it in a note. A picture no note uses is deleted after 5 days.",
+      "fields": {
+        "url": {
+          "name": "Web address",
+          "description": "Where Home Assistant can download the picture. PNG, JPEG, GIF, WebP or AVIF, up to 25 MB."
+        },
+        "data": {
+          "name": "Data",
+          "description": "The picture itself as Base64, instead of a web address. Only for small pictures: Home Assistant refuses messages over a few MB."
+        },
+        "name": {
+          "name": "Name",
+          "description": "What the picture shows, used to name the file."
+        }
+      }
+    },
+    "get_image": {
+      "name": "Get picture",
+      "description": "Returns a temporary address to view a picture from a note.",
+      "fields": {
+        "name": {
+          "name": "Name",
+          "description": "The picture's name, or its link as it stands in the note."
+        }
+      }
+    },
     "sync": {
       "name": "Sync",
       "description": "Re-reads the vault and regenerates the entity, device and area notes now."
@@ -236,6 +264,18 @@
     },
     "locked_folder": {
       "message": "{path} holds the generated notes and can't be deleted. Change where they go in the integration's options instead."
+    },
+    "image_download": {
+      "message": "The picture could not be downloaded: {error}."
+    },
+    "image_too_large": {
+      "message": "That picture is too large. The limit is 25 MB."
+    },
+    "image_not_base64": {
+      "message": "The data isn't valid Base64."
+    },
+    "not_an_image": {
+      "message": "That isn't a picture that can be shown. Use PNG, JPEG, GIF, WebP or AVIF."
     }
   }
 }
