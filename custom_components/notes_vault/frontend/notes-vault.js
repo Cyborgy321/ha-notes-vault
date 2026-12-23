@@ -1706,6 +1706,15 @@ const PANEL_STYLE = `
   :host([narrow]) .width { display: none; }
   :host([narrow]) .sidebar { width: 100%; border-right: none; }
   :host([narrow]) .layout.showing-note .sidebar, :host([narrow]) .layout:not(.showing-note) .main { display: none; }
+  .folder { display: flex; }
+  .folder .row { flex: 1; min-width: 0; }
+  /* With one pane a tap on a folder only opens it in the tree. This is the way to its page. */
+  .options { display: none; }
+  :host([narrow]) .options {
+    display: flex; flex: none; align-items: center; justify-content: center; width: 48px; padding: 0;
+    border: none; background: none; cursor: pointer; color: var(--secondary-text-color);
+  }
+  .options:hover, .options:focus-visible { background: var(--secondary-background-color); outline: none; }
   .empty { color: var(--secondary-text-color); padding: 32px 16px; text-align: center; }
   .secondary { color: var(--secondary-text-color); font-size: var(--ha-font-size-s, 12px); word-break: break-all; }
   .card-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -2116,6 +2125,7 @@ class NotesVaultPanel extends HTMLElement {
     const action = path.find((el) => el.dataset?.action)?.dataset.action;
     const folder = path.find((el) => el.hasAttribute?.("data-folder"))?.dataset.folder;
     const file = path.find((el) => el.hasAttribute?.("data-file"))?.dataset.file;
+    const options = path.find((el) => el.hasAttribute?.("data-options"))?.dataset.options;
     if (action === "width") {
       const width = WIDTHS[(WIDTHS.indexOf(this.getAttribute("width")) + 1) % WIDTHS.length];
       saveWidth(width);
@@ -2169,6 +2179,8 @@ class NotesVaultPanel extends HTMLElement {
       this._renderNav();
     } else if (action === "back") {
       this._go({});
+    } else if (options) {
+      this._go({ folder: options });
     } else if (folder !== undefined) {
       if (this._expanded.has(folder)) this._expanded.delete(folder);
       else this._expanded.add(folder);
@@ -2177,7 +2189,9 @@ class NotesVaultPanel extends HTMLElement {
       } catch (err) {
         // Private mode: the tree just won't remember.
       }
-      this._go({ folder });
+      // With one pane its page would cover what was just opened.
+      if (this.hasAttribute("narrow")) this._renderList();
+      else this._go({ folder });
     } else if (file) {
       this._go({ path: file });
     }
@@ -2222,15 +2236,20 @@ class NotesVaultPanel extends HTMLElement {
     const rows = [];
     for (const full of folders) {
       const open = this._expanded.has(full);
-      rows.push(
-        row({
-          attrs: `data-folder="${escapeHtml(full)}"`,
-          icon: open ? "mdi:folder-open-outline" : "mdi:folder-outline",
-          label: escapeHtml(baseName(full)),
-          active: full === this._folder,
-          indent: depth,
-        }),
-      );
+      const name = escapeHtml(baseName(full));
+      const button = row({
+        attrs: `data-folder="${escapeHtml(full)}" aria-expanded="${open}"`,
+        icon: open ? "mdi:folder-open-outline" : "mdi:folder-outline",
+        label: name,
+        active: full === this._folder,
+        indent: depth,
+      });
+      rows.push(`
+        <div class="folder">${button}
+          <button type="button" class="options" data-options="${escapeHtml(full)}" aria-label="Options for ${name}">
+            <ha-icon icon="mdi:dots-vertical"></ha-icon>
+          </button>
+        </div>`);
       if (open) rows.push(...this._treeRows(full, depth + 1));
     }
     const label = (n) => n.name || fileName(n.path);
