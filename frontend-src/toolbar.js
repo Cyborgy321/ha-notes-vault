@@ -59,6 +59,11 @@ const CSS = `
     overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: thin;
   }
   .cm-np-tools[hidden] { display: none; }
+  /* More buttons that way. */
+  .cm-np-tools.cm-np-more {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 36px), transparent);
+  }
   .cm-np-bar button {
     flex: none; font: inherit; cursor: pointer; border: 0; background: transparent;
     color: var(--primary-text-color); -webkit-tap-highlight-color: transparent;
@@ -188,6 +193,11 @@ export function createToolbar({ parent, getView, refocus, onPicture, onArrange, 
     return el;
   });
 
+  const hint = () =>
+    tools.classList.toggle("cm-np-more", tools.scrollWidth - tools.clientWidth - Math.abs(tools.scrollLeft) > 4);
+  tools.addEventListener("scroll", hint, { passive: true });
+  new ResizeObserver(hint).observe(tools);
+
   bar.append(tools, modes);
   parent.append(style, bar);
 
@@ -204,6 +214,7 @@ export function createToolbar({ parent, getView, refocus, onPicture, onArrange, 
       for (const el of pictureButtons) el.hidden = !picture;
       for (const el of buttons) el.hidden = !!picture && !["undo", "redo"].includes(el.dataset.format);
       if (everything.some((el) => el.hidden && el.tabIndex === 0)) rove(buttons[0]);
+      hint();
       const on = commands.activeFormats(state);
       for (const el of buttons) {
         const id = el.dataset.format;

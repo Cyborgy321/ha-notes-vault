@@ -11,7 +11,7 @@
  * show notes never download it.
  */
 
-import { autocompletion, closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
+import { autocompletion, completionStatus, closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import {
   deleteMarkupBackward,
@@ -534,9 +534,6 @@ const theme = EditorView.theme({
   ".cm-np-table-bar button:hover": { background: "var(--secondary-background-color)" },
   ".cm-np-table-bar button:disabled": { opacity: "0.4", cursor: "default" },
   ".cm-np-table-bar button:focus-visible": { outline: "2px solid var(--primary-color)" },
-  "@media (pointer: coarse)": {
-    ".cm-np-table-bar button": { width: "42px", height: "42px" },
-  },
   // The editor wraps lines anywhere, which would squeeze cells to a letter wide;
   // a table wraps at words and scrolls sideways when it doesn't fit.
   ".cm-np-table table": {
@@ -569,6 +566,7 @@ const theme = EditorView.theme({
     verticalAlign: "top",
   },
   // A column would otherwise be squeezed to make a picture in it fit.
+  ".cm-np-table .cm-np-picture, .cm-np-table img[width]": { maxWidth: "none" },
   ".cm-np-table img:not([width])": { maxWidth: "320px" },
   ".cm-np-uploading, .cm-np-missing": {
     color: "var(--secondary-text-color)",
@@ -592,13 +590,25 @@ const theme = EditorView.theme({
     fontFamily: "var(--ha-font-family-body, inherit)",
     maxWidth: "min(480px, 90vw)",
   },
-  ".cm-tooltip-autocomplete ul li": { padding: "4px 8px" },
+  // Wrapped, since the folder at the end is what tells two notes of a name apart.
+  ".cm-tooltip.cm-tooltip-autocomplete > ul > li": {
+    padding: "4px 8px",
+    whiteSpace: "normal",
+    overflowWrap: "anywhere",
+  },
   ".cm-completionMatchedText": { textDecoration: "none", fontWeight: "bold" },
   ".cm-tooltip-autocomplete ul li[aria-selected]": {
     backgroundColor: "var(--primary-color)",
     color: "var(--text-primary-color, white)",
   },
   ".cm-completionDetail": { color: "var(--secondary-text-color)", marginLeft: "8px" },
+  "li[aria-selected] .cm-completionDetail": { color: "inherit" },
+  // Last, to win over the sizes above.
+  "@media (pointer: coarse)": {
+    ".cm-np-table-bar button": { width: "42px", height: "42px" },
+    ".cm-np-task": { width: "20px", height: "20px" },
+    ".cm-tooltip.cm-tooltip-autocomplete > ul > li": { padding: "11px 12px" },
+  },
 });
 
 /** Offer notes to link to after `[[`, inserting a link Obsidian understands. */
@@ -722,7 +732,11 @@ export function createEditor({
           }
         },
         cellExtensions: (addToCell) => [
-          scrollMargins,
+          // Not with the list of notes open: it takes a cell, which the margin is
+          // larger than, for one that's out of sight and hides.
+          EditorView.scrollMargins.of((view) =>
+            completionStatus(view.state) === "active" ? null : { top: toolbar.dom.offsetHeight },
+          ),
           writing(cellLanguage),
           preview,
           pictures.cellExtension(addToCell),

@@ -365,6 +365,13 @@ const MD_STYLE = `
   .nv-code, td.nv-cell, th.nv-cell { position: relative; }
   /* Room for the button, so it never covers the text. */
   td.nv-cell, th.nv-cell { padding-inline-end: 32px; }
+  .nv-code > pre { padding-inline-end: 48px; }
+  /* The note breaks words anywhere, which would squeeze cells to a letter wide on a
+     phone. A table breaks at words, and scrolls sideways when it doesn't fit. */
+  td, th { overflow-wrap: break-word; }
+  /* For the same reason a picture in one keeps its size. */
+  td img[width], th img[width] { max-width: none; }
+  td img:not([width]), th img:not([width]) { max-width: 320px; }
   .nv-copy {
     position: absolute; top: 2px; inset-inline-end: 2px; display: inline-flex; padding: 4px;
     border: 1px solid var(--divider-color); border-radius: 4px; cursor: pointer; opacity: 0;
@@ -376,6 +383,12 @@ const MD_STYLE = `
   .nv-code:hover > .nv-copy, .nv-cell:hover > .nv-copy, .nv-copy:focus-visible, .nv-copy.done { opacity: 1; }
   @media (hover: none) {
     .nv-copy { opacity: 0.7; }
+  }
+  @media (pointer: coarse) {
+    .nv-copy { padding: 8px; }
+    td.nv-cell, th.nv-cell { height: 38px; padding-inline-end: 42px; }
+    .nv-code > pre { padding-inline-end: 56px; }
+    input[type="checkbox"] { width: 20px; height: 20px; vertical-align: middle; }
   }
   input[type="checkbox"]:not([disabled]) { cursor: pointer; }
   a.nv-missing { opacity: 0.7; }
@@ -512,7 +525,7 @@ const STYLE = `
     padding: 8px 12px;
   }
   /* The toolbar sticks to the very top, over the padding of the panel's scroll area. */
-  :host([variant="panel"]) .editor { min-height: 50vh; --notes-vault-bar-top: -16px; }
+  :host([variant="panel"]) .editor { min-height: 50vh; --notes-vault-bar-top: calc(-1 * var(--notes-vault-pad, 16px)); }
   .status { color: var(--secondary-text-color); font-size: var(--ha-font-size-s, 12px); }
   .head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; }
   .card-header.head { padding-block: 12px; }
@@ -531,7 +544,10 @@ const STYLE = `
     mask-image: linear-gradient(to bottom, #000 calc(100% - 4em), transparent);
   }
   .dialog-body { display: flex; flex-direction: column; gap: 16px; }
-  .actions, .card-actions { display: flex; justify-content: flex-end; align-items: center; gap: 8px; }
+  .actions, .card-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
+  @media (pointer: coarse) {
+    ha-button { --ha-button-height: 40px; }
+  }
   .card-actions .spacer, .actions .spacer { flex: 1; }
   ha-spinner { align-self: center; }
   ha-card + ha-card { margin-top: 16px; }
@@ -555,7 +571,7 @@ const STYLE = `
  * are internal and 2026.11 stopped registering `ha-list-item`.
  */
 const row = ({ attrs, icon, label, sub, active, indent = 0 }) => `
-  <button type="button" class="row${active ? " active" : ""}" ${attrs}${indent ? ` style="padding-left: ${16 + indent * 20}px"` : ""}>
+  <button type="button" class="row${active ? " active" : ""}" ${attrs}${indent ? ` style="padding-left: min(${16 + indent * 20}px, 40%)"` : ""}>
     ${icon ? `<ha-icon icon="${icon}"></ha-icon>` : ""}
     <span class="text"><span>${label}</span>${sub != null ? `<span class="sub">${sub}</span>` : ""}</span>
   </button>`;
@@ -1660,7 +1676,11 @@ if (!customElements.get("notes-vault-note")) {
 
 const PANEL_STYLE = `
   :host { display: block; height: 100%; }
-  .layout { display: flex; height: calc(100vh - var(--header-height, 56px)); }
+  .layout {
+    display: flex;
+    /* Less the notch and the home bar, which the app bar already keeps clear of. */
+    height: calc(100vh - var(--header-height, 56px) - var(--safe-area-inset-top, 0px) - var(--safe-area-inset-bottom, 0px));
+  }
   .sidebar {
     width: 320px;
     flex-shrink: 0;
@@ -1671,7 +1691,14 @@ const PANEL_STYLE = `
   }
   .sidebar ha-input-search { margin: 8px; }
   .list { flex: 1; overflow-y: auto; }
-  .main { flex: 1; overflow-y: auto; padding: 16px; box-sizing: border-box; }
+  .main {
+    flex: 1; min-width: 0; overflow-y: auto; box-sizing: border-box;
+    --notes-vault-pad: 16px; padding: var(--notes-vault-pad);
+  }
+  :host([narrow]) .main { --notes-vault-pad: 8px; }
+  @media (pointer: coarse) {
+    ha-button { --ha-button-height: 40px; }
+  }
   .main > * { max-width: 900px; margin: 0 auto; }
   :host([width="wide"]) .main > notes-vault-note { max-width: 1400px; }
   :host([width="full"]) .main > notes-vault-note { max-width: none; }
@@ -1705,6 +1732,9 @@ const TOP_LEVEL = "/";
 const parentOf = (path) => (path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "");
 const baseName = (path) => path.split("/").pop();
 
+/** Less room than this and the list and the note take turns, as they do on a phone. */
+const TWO_PANES = 720;
+
 /**
  * The Notes panel: the vault as a tree on the left, the note or folder on the right.
  * `?path=` opens a note, `?folder=` a folder.
@@ -1726,6 +1756,13 @@ class NotesVaultPanel extends HTMLElement {
     }
     this._onLocation = () => this._syncFromUrl();
     this._onSaved = () => this._hass && this._loadTree();
+    // Home Assistant's `narrow` is about the window. Its sidebar can leave far less.
+    this._resize = new ResizeObserver(([entry]) => {
+      const { width } = entry.contentRect;
+      if (!width || width < TWO_PANES === !!this._tight) return;
+      this._tight = width < TWO_PANES;
+      this._renderNav();
+    });
   }
 
   set hass(hass) {
@@ -1741,7 +1778,6 @@ class NotesVaultPanel extends HTMLElement {
 
   set narrow(narrow) {
     this._narrow = narrow;
-    this.toggleAttribute("narrow", !!narrow);
     this._renderNav();
   }
 
@@ -1758,12 +1794,14 @@ class NotesVaultPanel extends HTMLElement {
     window.addEventListener("location-changed", this._onLocation);
     window.addEventListener("popstate", this._onLocation);
     window.addEventListener("notes-vault-tree", this._onSaved);
+    this._resize.observe(this);
   }
 
   disconnectedCallback() {
     window.removeEventListener("location-changed", this._onLocation);
     window.removeEventListener("popstate", this._onLocation);
     window.removeEventListener("notes-vault-tree", this._onSaved);
+    this._resize.disconnect();
   }
 
   _init() {
@@ -1858,9 +1896,12 @@ class NotesVaultPanel extends HTMLElement {
   }
 
   _renderNav() {
+    const onePane = !!(this._narrow || this._tight);
+    this.toggleAttribute("narrow", onePane);
     const nav = this.shadowRoot.querySelector(".nav");
     if (!nav) return;
-    const showBack = this._narrow && (this._path || this._folder || this._form);
+    this.shadowRoot.querySelector("ha-top-app-bar-fixed").narrow = !!this._narrow;
+    const showBack = onePane && (this._path || this._folder || this._form);
     nav.innerHTML = showBack
       ? `<ha-icon-button label="Back" data-action="back"><ha-icon icon="mdi:arrow-left"></ha-icon></ha-icon-button>`
       : `<ha-menu-button></ha-menu-button>`;
