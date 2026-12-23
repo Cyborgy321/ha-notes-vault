@@ -335,6 +335,27 @@ const saveMode = (mode) => {
   }
 };
 
+/* -- Panel width -------------------------------------------------------------------- */
+
+const WIDTH_KEY = "notes-vault-width";
+/** How wide a note gets in the panel, narrowest first, as the button goes through them. */
+const WIDTHS = ["normal", "wide", "full"];
+const readWidth = () => {
+  try {
+    const width = localStorage.getItem(WIDTH_KEY);
+    return WIDTHS.includes(width) ? width : "normal";
+  } catch (err) {
+    return "normal";
+  }
+};
+const saveWidth = (width) => {
+  try {
+    localStorage.setItem(WIDTH_KEY, width);
+  } catch (err) {
+    // Private mode: the choice just isn't remembered.
+  }
+};
+
 /* -- Reading view extras ----------------------------------------------------------- */
 
 const MDI_COPY = "M19,21H8V7H19M19,5H8A2,2 0 0,0 6,7V21A2,2 0 0,0 8,23H19A2,2 0 0,0 21,21V7A2,2 0 0,0 19,5M16,1H4A2,2 0 0,0 2,3V17H4V3H16V1Z";
@@ -1652,6 +1673,10 @@ const PANEL_STYLE = `
   .list { flex: 1; overflow-y: auto; }
   .main { flex: 1; overflow-y: auto; padding: 16px; box-sizing: border-box; }
   .main > * { max-width: 900px; margin: 0 auto; }
+  :host([width="wide"]) .main > notes-vault-note { max-width: 1400px; }
+  :host([width="full"]) .main > notes-vault-note { max-width: none; }
+  /* A small screen is all note already. */
+  :host([narrow]) .width { display: none; }
   :host([narrow]) .sidebar { width: 100%; border-right: none; }
   :host([narrow]) .layout.showing-note .sidebar, :host([narrow]) .layout:not(.showing-note) .main { display: none; }
   .empty { color: var(--secondary-text-color); padding: 32px 16px; text-align: center; }
@@ -1747,6 +1772,9 @@ class NotesVaultPanel extends HTMLElement {
       <ha-top-app-bar-fixed>
         <span slot="navigationIcon" class="nav"></span>
         <div slot="title">Notes</div>
+        <ha-icon-button slot="actionItems" class="width" data-action="width">
+          <ha-icon icon="mdi:arrow-expand-horizontal"></ha-icon>
+        </ha-icon-button>
         <ha-icon-button slot="actionItems" label="New folder" data-action="newFolder">
           <ha-icon icon="mdi:folder-plus-outline"></ha-icon>
         </ha-icon-button>
@@ -1777,9 +1805,17 @@ class NotesVaultPanel extends HTMLElement {
       if (ev.detail.deleted) this._go({ folder: parentOf(ev.detail.path) || null });
       this._loadTree();
     });
+    this._setWidth(readWidth());
     this._renderNav();
     this._loadTree();
     this._syncFromUrl();
+  }
+
+  _setWidth(width) {
+    this.setAttribute("width", width);
+    const button = this.shadowRoot.querySelector(".width");
+    button.label = `Note width: ${width}`;
+    button.setAttribute("label", button.label);
   }
 
   // -- Navigation ----------------------------------------------------------------
@@ -2039,7 +2075,13 @@ class NotesVaultPanel extends HTMLElement {
     const action = path.find((el) => el.dataset?.action)?.dataset.action;
     const folder = path.find((el) => el.hasAttribute?.("data-folder"))?.dataset.folder;
     const file = path.find((el) => el.hasAttribute?.("data-file"))?.dataset.file;
-    if (action === "newNote") {
+    if (action === "width") {
+      const width = WIDTHS[(WIDTHS.indexOf(this.getAttribute("width")) + 1) % WIDTHS.length];
+      saveWidth(width);
+      this._setWidth(width);
+      // On a window with no room to spare nothing else would show for it.
+      toast(`Note width: ${width}`);
+    } else if (action === "newNote") {
       this._openForm({
         title: "New note",
         submit: "Create",
