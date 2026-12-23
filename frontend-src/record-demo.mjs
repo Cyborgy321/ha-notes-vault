@@ -38,10 +38,12 @@ await page.goto(URL_);
 await page.locator('input[autocomplete="username"]').fill(process.env.HA_USER, { timeout: 30000 });
 await page.locator('input[autocomplete="current-password"]').fill(process.env.HA_PASS);
 await page.keyboard.press("Enter");
-await page.waitForSelector("notes-vault-note .cm-content", { timeout: 30000 });
+await page.waitForSelector('notes-vault-note [data-action="edit"]', { timeout: 30000 });
 // A fresh profile reloads once, a few seconds in, as Home Assistant's service
 // worker takes over. Let that happen before recording.
 await page.waitForTimeout(9000);
+// Notes open for reading; Edit brings up the editor.
+await page.locator('notes-vault-note [data-action="edit"]').click();
 await page.waitForSelector("notes-vault-note .cm-content", { timeout: 30000 });
 await page.waitForTimeout(2500);
 

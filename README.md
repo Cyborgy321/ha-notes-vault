@@ -32,6 +32,7 @@ Notes Vault gives Home Assistant a notes vault, with a generated note for every 
 
 - [What you get](#what-you-get)
 - [Install](#install)
+- [Reading and editing](#reading-and-editing)
 - [For your AI assistant](#for-your-ai-assistant)
 - [The vault](#the-vault)
 - [Templates](#templates)
@@ -59,7 +60,8 @@ Notes Vault gives Home Assistant a notes vault, with a generated note for every 
 
 - **A Notes panel** in the sidebar: the whole vault as a tree, with search, backlinks, and folders you can create, rename, move and delete. Administrators only, since the vault can hold anything.
 - **Notes where you need them:** in every entity's more-info dialog, on device and area pages, and in the automation, script and scene editors. Wikilinks open the entity, device, area or note they point at.
-- **An editor like Obsidian's.** Markdown renders as you write it, and the syntax shows only on the line you're editing. Type `[[` to link a note, an entity, a device or an area. The panel saves as you type.
+- **An editor like Obsidian's.** Markdown renders as you write it, and the syntax shows only on the line you're editing. Type `[[` to link a note, an entity, a device or an area.
+- **Reading first.** Every note opens in a reading view, with **Edit** at the top. There are [two ways to write](#reading-and-editing).
 - **A generated note for everything**, linked to its device, area, integration and whatever it's built from, so Obsidian's graph and backlinks show how your home fits together.
 - **Templates**, so a light's note asks for the bulb and the breaker and a battery device's for a replacement log.
 - **Actions for AI and automations**, plus a skill that teaches assistants to use them.
@@ -71,6 +73,19 @@ Notes Vault gives Home Assistant a notes vault, with a generated note for every 
 Click the badge above (or add this repository to HACS as a custom **Integration**), install, restart, then add **Notes Vault** from **Settings → Devices & services**.
 
 Setup asks for one thing: the folder that holds the vault, relative to the config directory (default `notes_vault`). It's created if missing and included in backups. The first sync writes the generated notes once Home Assistant has started.
+
+## Reading and editing
+
+Every note opens in a reading view. For administrators, **Edit** at the top starts editing. In the panel the note saves as you type and **Done** returns you to reading; elsewhere you **Save** or **Cancel**.
+
+The editor has two modes, remembered per browser:
+
+- **Formatted:** a live preview with a toolbar, and Ctrl/Cmd+B, I and K. Tables can be selected and copied, and **Edit table** opens one for editing.
+- **Markdown:** the plain source.
+
+In the reading view you can copy code blocks and table cells. Administrators can also tick tasks, and follow a link to a missing note to create it.
+
+The version of a note from before each edit session is kept in the vault's `.trash/` folder for 30 days. If you close a dialog with unsaved text, it is kept until you reload the page, and you're offered the chance to resume.
 
 ## For your AI assistant
 
@@ -150,7 +165,7 @@ Bulb is an E27, 2700K. Replaced 2026-01-10.
 - **Removing something keeps what you wrote.** Its note stays, marked `ha_removed: true`. Only notes nobody wrote in are deleted.
 - **`Index.md` lists every note with something written in it**, the quickest way to see what you or an assistant have written down, and links the views and templates at the top. It's regenerated; don't edit it.
 - **Everything outside `Home Assistant/` is yours** and never touched.
-- **Nothing is lost by accident.** Deleted notes and folders go to `.trash/`, the same folder Obsidian uses, and stay there for 30 days. So does the old version of anything an assistant replaces. A save based on an outdated version (you had the note open while an assistant or Obsidian changed it) is refused instead of overwriting the newer change.
+- **Nothing is lost by accident.** Deleted notes and folders go to `.trash/`, the same folder Obsidian uses, and stay there for 30 days. So does the old version of anything an assistant replaces, and the version of a note from before you edited it. A save based on an outdated version (you had the note open while an assistant or Obsidian changed it) is refused instead of overwriting the newer change.
 
 ## Templates
 
