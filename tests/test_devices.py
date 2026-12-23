@@ -219,3 +219,18 @@ async def test_sync_does_not_read_deprecated_config_entries(
     await manager.async_sync()
     assert (vault_dir / f"{DEVICES}/Plug.md").exists()
     assert "DeviceEntry.config_entries" not in caplog.text
+
+
+async def test_numeric_model_does_not_stop_the_sync(
+    hass: HomeAssistant, manager: NotesVault, vault_dir: Path
+) -> None:
+    """Some integrations register a number as the model, even with no name."""
+    entry = _entry(hass, "traeger")
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, identifiers={("traeger", "g")}, model=2104
+    )
+    assert device.model == 2104
+    await manager.async_sync()
+    note = parse_note((vault_dir / f"{DEVICES}/2104.md").read_text())
+    assert note.frontmatter["name"] == "2104"
+    assert note.frontmatter["model"] == "2104"

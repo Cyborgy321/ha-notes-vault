@@ -704,13 +704,16 @@ class NotesVault:
             )
             area = area_reg.async_get_area(area_id) if area_id else None
             names = [self._integration_name(d) for d in integrations]
-            name = (
+            # Some integrations register numbers here, which Home Assistant lets by.
+            model = str(primary.model) if primary.model else None
+            manufacturer = str(primary.manufacturer) if primary.manufacturer else None
+            name = str(
                 primary.name_by_user
                 or next((m.name_by_user for m in members if m.name_by_user), None)
                 or primary.name
                 or next((m.name for m in members if m.name), None)
-                or primary.model
-                or primary.manufacturer
+                or model
+                or manufacturer
                 or (f"{names[0]} device" if names else group)
             )
             # Integrations and add-ons register "service" devices: software, not
@@ -747,10 +750,8 @@ class NotesVault:
                         q
                         for q in (
                             safe_name(area.name) if area else None,
-                            safe_name(primary.model) if primary.model else None,
-                            safe_name(primary.manufacturer)
-                            if primary.manufacturer
-                            else None,
+                            safe_name(model) if model else None,
+                            safe_name(manufacturer) if manufacturer else None,
                             safe_name(", ".join(names)) if names else None,
                         )
                         if q and q != stem
@@ -765,8 +766,8 @@ class NotesVault:
                 if len(members) > 1
                 else None,
                 "name": name,
-                "manufacturer": primary.manufacturer,
-                "model": primary.model,
+                "manufacturer": manufacturer,
+                "model": model,
                 "integration": integrations,
                 "labels": label_names(labels),
                 "ha_url": self._url(f"/config/devices/device/{primary.id}"),
