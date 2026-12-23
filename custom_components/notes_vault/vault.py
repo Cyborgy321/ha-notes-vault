@@ -485,10 +485,33 @@ class Vault:
             + "|".join(re.escape(t) for t in sorted(targets, key=len, reverse=True))
             + r")(?=[\]|#^])"
         )
+
+        def rewrite(value: Any) -> Any:
+            if isinstance(value, str):
+                return pattern.sub(lambda m: f"[[{targets[m.group(1)]}", value)
+            if isinstance(value, list):
+                return [rewrite(item) for item in value]
+            if isinstance(value, dict):
+                return {key: rewrite(item) for key, item in value.items()}
+            return value
+
+        # YAML may double an apostrophe, so such a name can be there without matching.
+        quoted = any("'" in target for target in targets)
         changed: list[str] = []
         for path in self.iter_markdown():
             text = self.read_text(path)
-            updated = pattern.sub(lambda m: f"[[{targets[m.group(1)]}", text)
+            updated = rewrite(text)
+            if updated == text and not quoted:
+                continue
+            note = parse_note(text)
+            # A name with a quote in it is written differently in YAML, so replacing
+            # it as text can miss it or break the block. Only then is the block
+            # written afresh, which would cost the user's own comments and layout.
+            if note.valid and note.frontmatter:
+                wanted = rewrite(note.frontmatter)
+                result = parse_note(updated)
+                if not result.valid or result.frontmatter != wanted:
+                    updated = render_note(wanted, rewrite(note.body))
             if updated != text:
                 self.write_text(path, updated)
                 changed.append(path)

@@ -112,6 +112,31 @@ def test_rewrite_links(vault: Vault) -> None:
 
 
 @pytest.mark.parametrize(
+    ("old", "new"), [("Laptop", "Alex's Laptop"), ("Alex's Laptop", "Laptop")]
+)
+def test_rewrite_links_keeps_frontmatter_valid(
+    vault: Vault, old: str, new: str
+) -> None:
+    """A quote in a name, old or new, survives in YAML and in the body."""
+    vault.write_text(
+        "Note.md",
+        render_note({"devices": [f"[[Devices/{old}|x]]"], "n": 1}, f"[[{old}]]\n"),
+    )
+    assert vault.rewrite_links({f"Devices/{old}": f"Devices/{new}"}) == ["Note.md"]
+    note = parse_note(vault.read_text("Note.md"))
+    assert note.valid
+    assert note.frontmatter == {"devices": [f"[[Devices/{new}|x]]"], "n": 1}
+    assert note.body == f"[[{new}]]\n"
+
+
+def test_rewrite_links_leaves_the_layout_alone(vault: Vault) -> None:
+    """Frontmatter that can be edited in place keeps its comments."""
+    vault.write_text("Note.md", "---\n# mine\nat: '[[Shed]]'\n---\nText\n")
+    vault.rewrite_links({"Shed": "Barn"})
+    assert vault.read_text("Note.md") == "---\n# mine\nat: '[[Barn]]'\n---\nText\n"
+
+
+@pytest.mark.parametrize(
     ("line", "expected"),
     [
         ("- See [[Home Assistant/Areas/Bedroom|Bedroom]]", "See Bedroom"),
