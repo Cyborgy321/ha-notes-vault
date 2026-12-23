@@ -10,7 +10,7 @@
       "name": "ha-notes-vault",
       "source": "./",
       "description": "Teaches Claude to read and write the Home Assistant Notes Vault: check a device's note before touching it, write down what it learns afterwards.",
-      "homepage": "https://github.com/FezVrasta/ha-notes-vault",
+      "homepage": "https://github.com/Cyborgy321/ha-notes-vault",
       "license": "MIT",
       "keywords": [
         "home-assistant",

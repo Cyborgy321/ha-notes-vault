@@ -5,8 +5,8 @@
     "name": "Federico Zivolo",
     "url": "https://github.com/FezVrasta"
   },
-  "homepage": "https://github.com/FezVrasta/ha-notes-vault",
-  "repository": "https://github.com/FezVrasta/ha-notes-vault",
+  "homepage": "https://github.com/Cyborgy321/ha-notes-vault",
+  "repository": "https://github.com/Cyborgy321/ha-notes-vault",
   "license": "MIT",
   "keywords": ["home-assistant", "notes", "obsidian", "memory"]
 }
