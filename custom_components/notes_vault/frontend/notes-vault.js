@@ -22,6 +22,17 @@ const VERSION = "0.1.0";
 const POLL_MS = 700;
 const PANEL_PATH = "/notes-vault";
 
+/*
+ * Home Assistant puts its own element registry, and the HTMLElement that goes with it,
+ * in place while it starts. What's defined before that is lost: a card would be a
+ * "Configuration error" and the panel empty until a reload. So wait for it to start.
+ * The time limit is for a page without Home Assistant's main element.
+ */
+await Promise.race([
+  customElements.whenDefined("home-assistant"),
+  new Promise((resolve) => setTimeout(resolve, 10000)),
+]);
+
 const getHass = () => document.querySelector("home-assistant")?.hass;
 
 let infoPromise;
@@ -366,6 +377,61 @@ const WIKILINK = /(!?)\[\[((?:\\(?!\|)|[^\]|#^\\\n])+)(?:[#^](?:\\(?!\|)|[^\]|\\
 /** A name as literal Markdown text, whatever characters are in it. */
 const escapeMd = (s) => String(s).trim().replace(/[\\`*_[\]<>|~&#!]/g, "\\$&");
 
+/* -- Home Assistant's own elements ------------------------------------------------- */
+
+/** Wait for something, but not forever. */
+const within = async (ms, check) => {
+  for (const end = Date.now() + ms; !check(); ) {
+    if (Date.now() > end) throw new Error("timed out");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+};
+
+/**
+ * What makes Home Assistant load one of its elements. From 2027.1 it loads each only
+ * once one of its own pages needs it, so a note opened first would stay blank.
+ */
+const LOADERS = {
+  "ha-markdown": async () => (await window.loadCardHelpers()).createCardElement({ type: "markdown", content: "" }),
+  "ha-form": async () => {
+    (await window.loadCardHelpers()).createCardElement({ type: "entities", entities: [] });
+    await within(20000, () => customElements.get("hui-entities-card"));
+    await customElements.get("hui-entities-card").getConfigElement();
+  },
+  "ha-expansion-panel": async () => {
+    await loadElement("ha-form");
+    const form = document.createElement("ha-form");
+    Object.assign(form, { data: {}, schema: [{ type: "expandable", name: "", title: "", flatten: true, schema: [] }] });
+    form.hass = document.querySelector("home-assistant")?.hass;
+    form.style.display = "none";
+    document.body.append(form);
+    try {
+      await within(20000, () => customElements.get("ha-expansion-panel"));
+    } finally {
+      form.remove();
+    }
+  },
+  // The to-do page is the smallest one with that header.
+  "ha-top-app-bar-fixed": async () => {
+    const pages = document.createElement("partial-panel-resolver");
+    await pages._getRoutes({ todo: { component_name: "todo", url_path: "todo" } }).routes.todo.load();
+  },
+};
+
+const loadingElements = new Map();
+
+/** Have Home Assistant load one of its elements, unless it has. */
+const loadElement = (tag) => {
+  if (customElements.get(tag)) return Promise.resolve();
+  if (!loadingElements.has(tag)) {
+    const job = within(20000, () => customElements.get(tag) || window.loadCardHelpers)
+      .then(() => customElements.get(tag) || LOADERS[tag]())
+      .catch((err) => console.warn(`Notes Vault could not load ${tag}`, err));
+    loadingElements.set(tag, job);
+  }
+  return loadingElements.get(tag);
+};
+
 /** A link destination can't hold bare parentheses. */
 const mdHref = (href) => href.replace(/\(/g, "%28").replace(/\)/g, "%29");
 
@@ -388,7 +454,8 @@ const renderWikilinks = (text, links, { inPanel, canBrowse, notePaths, missing, 
         return "*Loading picture…*";
       }
       const width = /(?:^|\|)(\d{1,4})(?:x\d+)?$/.exec(label || "")?.[1];
-      return `<img src="${escapeHtml(url)}" alt="Picture"${width ? ` width="${width}"` : ""}>`;
+      // With only the tag on a line, Markdown takes the lines below for HTML too.
+      return `<img src="${escapeHtml(url)}" alt="Picture"${width ? ` width="${width}"` : ""}><!-- -->`;
     }
     if (bang && ATTACHED.test(target)) {
       const name = (label || "").trim() || target;
@@ -1115,6 +1182,7 @@ class NotesVaultNote extends HTMLElement {
 
   connectedCallback() {
     liveNotes.add(this);
+    loadElement("ha-markdown");
     this._subscribe();
     if (this._gone) {
       this._gone = false;
@@ -1922,6 +1990,7 @@ class NotesVaultNote extends HTMLElement {
       body = `<ha-spinner size="small"></ha-spinner>${waiting}`;
     } else if (session) {
       const form = s.plain ? `<ha-form></ha-form>` : "";
+      if (form) loadElement("ha-form");
       const editor = s.plain ? "" : `<div class="editor-slot"></div>`;
       const reload = session.conflict ? `<ha-button slot="action" size="s" data-action="reload">Load the new version</ha-button>` : "";
       const error = session.error
@@ -2001,6 +2070,7 @@ class NotesVaultNote extends HTMLElement {
     }
 
     const bottom = actions ? `<div class="actions"${only}>${actions}</div>` : "";
+    if (variant === "inline") loadElement("ha-expansion-panel");
     const markup =
       variant === "dialog"
         ? `<div class="dialog-body">${headActions ? `<div class="head-row">${head}</div>` : ""}${content}${bottom}</div>`
@@ -2250,6 +2320,8 @@ class NotesVaultPanel extends HTMLElement {
     window.addEventListener("location-changed", this._onLocation);
     window.addEventListener("popstate", this._onLocation);
     window.addEventListener("notes-vault-tree", this._onSaved);
+    loadElement("ha-top-app-bar-fixed");
+    loadElement("ha-form");
     this._resize.observe(this);
   }
 
