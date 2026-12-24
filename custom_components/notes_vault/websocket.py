@@ -13,7 +13,7 @@ from homeassistant.exceptions import HomeAssistantError, Unauthorized
 
 from .const import CONF_WEBDAV, DAV_COLLECTION, DAV_URL
 from .manager import DocKey, LockedFolderError, NotesVault, loaded_manager
-from .vault import ConflictError, StaleError, VaultError
+from .vault import ConflictError, NotFoundError, StaleError, VaultError
 
 _TARGET = {
     vol.Exclusive("entity_id", "target"): str,
@@ -96,6 +96,8 @@ def async_setup_websocket(hass: HomeAssistant) -> None:
         ws_mkdir,
         ws_move,
         ws_file,
+        ws_history,
+        ws_version,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -112,6 +114,7 @@ def ws_info(
         {
             "loaded": manager is not None,
             "can_edit": connection.user.is_admin,
+            "history": manager is not None and manager.has_history,
             "webdav_url": f"{DAV_URL}/{DAV_COLLECTION}"
             if manager and manager.options[CONF_WEBDAV]
             else None,
@@ -268,3 +271,37 @@ async def ws_move(hass, connection, msg, manager: NotesVault) -> dict[str, Any]:
 async def ws_file(hass, connection, msg, manager: NotesVault) -> dict[str, Any]:
     """Return the size of an attached file, or null if it's gone."""
     return {"size": await manager.async_file_size(msg["name"])}
+
+
+def _path(manager: NotesVault, msg: dict[str, Any]) -> str | None:
+    """Return where the note asked for is, if there is one."""
+    return msg["path"] if "path" in msg else manager.index.get(_target(manager, msg))
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "notes_vault/history", **_TARGET_OR_PATH}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_manager
+async def ws_history(hass, connection, msg, manager: NotesVault) -> dict[str, Any]:
+    """List the versions of a note, the newest first."""
+    path = _path(manager, msg)
+    return {"versions": await manager.async_versions(path) if path else []}
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "notes_vault/version",
+        vol.Required("version"): str,
+        **_TARGET_OR_PATH,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_manager
+async def ws_version(hass, connection, msg, manager: NotesVault) -> dict[str, Any]:
+    """Return one version of a note."""
+    if (path := _path(manager, msg)) is None:
+        raise NotFoundError("There is no note")
+    return await manager.async_version(path, msg["version"])

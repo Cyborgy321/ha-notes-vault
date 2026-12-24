@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import logging
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -22,7 +23,7 @@ from typing import Any
 import yaml
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, EVENT_STATE_CHANGED
 from homeassistant.core import Event, HassJob, HomeAssistant, callback
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import (
     area_registry as ar,
 )
@@ -108,6 +109,7 @@ from .vault import (
     StaleError,
     Vault,
     VaultError,
+    decode,
     link_names,
     link_target,
     parse_note,
@@ -593,6 +595,72 @@ class NotesVault:
                 self._history_failed = True
             else:
                 self._history_failed = False
+
+    @property
+    def has_history(self) -> bool:
+        """Return whether changes are logged."""
+        return self._history is not None
+
+    async def _async_versions(self, path: str) -> list[dict[str, Any]]:
+        """Return the texts a note has had, the newest first."""
+        # What was only just written belongs in it too.
+        await self.async_record()
+        history = self._history
+        if history is None:
+            raise HomeAssistantError("The log of changes is turned off")
+
+        def _text(note: Note | None) -> str:
+            # An editor on Windows saving other line ends isn't a change to the text.
+            return note.body.replace("\r\n", "\n").strip("\n") if note else ""
+
+        def _read() -> list[dict[str, Any]]:
+            logged = history.versions(self.vault.root, path)
+            now = _text(self._read_existing(path)[0])
+            versions: list[dict[str, Any]] = []
+            before = ""
+            for version in reversed(logged):
+                note = _text(parse_note(decode(version.data)))
+                # An update of the frontmatter only isn't a version of the text.
+                if note == before:
+                    continue
+                old, new = Counter(before.split("\n")), Counter(note.split("\n"))
+                before = note
+                if note:
+                    versions.append(
+                        {
+                            "id": version.id,
+                            "time": version.time,
+                            "added": sum(n for line, n in (new - old).items() if line),
+                            "removed": sum(
+                                n for line, n in (old - new).items() if line
+                            ),
+                            "note": note,
+                            "current": False,
+                        }
+                    )
+            if versions and versions[-1]["note"] == now:
+                versions[-1]["current"] = True
+            return versions[::-1]
+
+        try:
+            return await self.hass.async_add_executor_job(_read)
+        except HistoryError as err:
+            raise HomeAssistantError(f"Could not read the log: {err}") from err
+
+    async def async_versions(self, path: str) -> list[dict[str, Any]]:
+        """List the versions of a note, without their text."""
+        return [
+            {key: value for key, value in version.items() if key != "note"}
+            for version in await self._async_versions(self.vault.normalize(path))
+        ]
+
+    async def async_version(self, path: str, version_id: str) -> dict[str, Any]:
+        """Return one version of a note."""
+        for version in await self._async_versions(self.vault.normalize(path)):
+            if version["id"] == version_id:
+                links = await self.async_resolve_links(version["note"])
+                return {**version, "links": links}
+        raise HomeAssistantError("This version is no longer in the log")
 
     @callback
     def _schedule_record(self) -> None:

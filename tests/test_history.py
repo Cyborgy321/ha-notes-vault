@@ -54,7 +54,7 @@ def root(tmp_path: Path) -> Path:
     """Return a vault with one note."""
     root = tmp_path / "vault"
     root.mkdir()
-    (root / "a.md").write_text("one\ntwo\nthree\nfour\n")
+    (root / "a.md").write_bytes(b"one\ntwo\nthree\nfour\n")
     return root
 
 
@@ -224,3 +224,83 @@ async def test_turned_off(
     await manager.async_set_file("Mine.md", "one")
     await _pass(hass, HISTORY_INTERVAL)
     assert not (tmp_path / ".storage" / "notes_vault.git").exists()
+
+
+def test_versions(history: History, root: Path) -> None:
+    """Every text of a file is there, from before it was renamed too."""
+    assert history.versions(root, "a.md") == []
+    history.record(root, "2026-01-02T03:04:05+02:00")
+    (root / "x.md").write_text("other")
+    (root / "a.md").rename(root / "[x].md")
+    history.record(root)
+    (root / "[x].md").write_bytes("one\ntwo\nthree\nfünf\0\n".encode())
+    history.record(root)
+    versions = history.versions(root, "[x].md")
+    assert [v.data for v in versions] == [
+        "one\ntwo\nthree\nfünf\0\n".encode(),
+        *[(root / "[x].md").read_bytes().replace("fünf\0".encode(), b"four")] * 2,
+    ]
+    assert versions[-1].time == "2026-01-02T03:04:05+02:00"
+    (root / "[x].md").unlink()
+    history.record(root)
+    assert len(history.versions(root, "[x].md")) == 3
+    assert history.versions(root, "never.md") == []
+
+
+async def test_versions_over_the_websocket(
+    hass: HomeAssistant,
+    home: dict,
+    manager: NotesVault,
+    vault_dir: Path,
+    hass_ws_client,
+) -> None:
+    """The texts a note has had, without the updates of its frontmatter."""
+    client = await hass_ws_client(hass)
+
+    async def _call(command: str, **data) -> dict:
+        await client.send_json_auto_id({"type": f"notes_vault/{command}", **data})
+        return await client.receive_json()
+
+    assert (await _call("info"))["result"]["history"] is True
+    await manager.async_set_file("Mine.md", "one\ntwo")
+    first = (await _call("history", path="Mine.md"))["result"]["versions"]
+    assert [(v["added"], v["removed"], v["current"]) for v in first] == [(2, 0, True)]
+    await manager.async_set_file("Mine.md", "one\nthree\n[[Mine]]")
+    await _call("history", path="Mine.md")
+    path = vault_dir / "Mine.md"
+    path.write_text("---\nmine: 1\n---\n" + path.read_text())
+    versions = (await _call("history", path="Mine.md"))["result"]["versions"]
+    assert [(v["added"], v["removed"], v["current"]) for v in versions] == [
+        (2, 1, True),
+        (2, 0, False),
+    ]
+    assert "note" not in versions[0]
+
+    old = await _call("version", path="Mine.md", version=versions[1]["id"])
+    assert old["result"]["note"] == "one\ntwo"
+    new = await _call("version", path="Mine.md", version=versions[0]["id"])
+    assert new["result"]["links"]["Mine"]["path"] == "Mine.md"
+    assert not (await _call("version", path="Mine.md", version="0" * 40))["success"]
+    assert not (await _call("history", path="../x.md"))["success"]
+
+    entity_id = home["light"].entity_id
+    before = (await _call("history", entity_id=entity_id))["result"]["versions"]
+    await _call("set", entity_id=entity_id, note="mine")
+    after = (await _call("history", entity_id=entity_id))["result"]["versions"]
+    assert len(after) == len(before) + 1
+    assert (await _call("history", entity_id="light.none"))["success"] is False
+
+
+async def test_versions_are_for_administrators(
+    hass: HomeAssistant,
+    manager: NotesVault,
+    hass_ws_client,
+    hass_read_only_access_token: str,
+) -> None:
+    """Text that was taken out of a note may have been taken out for a reason."""
+    client = await hass_ws_client(hass, hass_read_only_access_token)
+    for command in ({"type": "history"}, {"type": "version", "version": "x"}):
+        await client.send_json_auto_id(
+            {**command, "type": f"notes_vault/{command['type']}", "path": "a.md"}
+        )
+        assert (await client.receive_json())["error"]["code"] == "unauthorized"

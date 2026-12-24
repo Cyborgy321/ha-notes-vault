@@ -1032,6 +1032,8 @@ const STYLE = `
   ha-spinner { align-self: center; }
   ha-card + ha-card { margin-top: 16px; }
   .rows { display: flex; flex-direction: column; padding: 4px 0; }
+  .versions { margin: 0 -16px; max-height: 60vh; overflow-y: auto; }
+  .version { color: var(--secondary-text-color); }
   .row {
     display: flex; align-items: center; gap: 16px; width: 100%; box-sizing: border-box;
     min-height: 48px; padding: 8px 16px; border: none; background: none; cursor: pointer;
@@ -1056,6 +1058,17 @@ const row = ({ attrs, icon, label, sub, active, indent = 0, drag = false }) => `
     ${icon ? `<ha-icon icon="${icon}"></ha-icon>` : ""}
     <span class="text"><span>${label}</span>${sub != null ? `<span class="sub">${sub}</span>` : ""}</span>
   </${drag ? "div" : "button"}>`;
+
+/** A moment as Home Assistant is set to write it. */
+const formatTime = (hass, iso) => {
+  const { language, time_format: format, time_zone: zone } = hass.locale || {};
+  const options = { dateStyle: "medium", timeStyle: "short" };
+  if (format === "12" || format === "24") options.hour12 = format === "12";
+  if (zone === "server" && hass.config?.time_zone) options.timeZone = hass.config.time_zone;
+  return new Date(iso).toLocaleString(format === "system" ? undefined : language, options);
+};
+
+const lines = (n) => `${n} ${n === 1 ? "line" : "lines"}`;
 
 const NOTE_FIELD = { name: "note", selector: { text: { multiline: true } } };
 const BLANK = "__blank__";
@@ -1238,6 +1251,7 @@ class NotesVaultNote extends HTMLElement {
         this._state = { unavailable: true };
         setTimeout(() => this.isConnected && target === this._target && this._load({ edit, notice }), 10000);
       } else {
+        this._hasHistory = info.history;
         const result = await hass.callWS({ type: "notes_vault/get", ...target });
         if (target !== this._target || this._state.session) return;
         this._state = { ...result, canEdit: info.can_edit, notice };
@@ -1260,7 +1274,7 @@ class NotesVaultNote extends HTMLElement {
     const target = this._target;
     const state = this._state;
     const busy = () => this._ticks?.pending && this._ticks.target === target;
-    if (state.loading || busy()) return;
+    if (state.loading || state.past || busy()) return;
     try {
       const result = await this.hass.callWS({ type: "notes_vault/get", ...target });
       if (target !== this._target || state !== this._state || state.session || busy()) return;
@@ -1793,6 +1807,102 @@ class NotesVaultNote extends HTMLElement {
     this._refresh();
   }
 
+  // -- Past versions ---------------------------------------------------------------
+
+  /** Ask for something about the past versions, and show it unless they were left. */
+  async _ask(past, message) {
+    this._render();
+    try {
+      const result = await this.hass.callWS({ ...message, ...this._target });
+      if (this._state.past !== past) return;
+      Object.assign(past, result, { loading: false });
+    } catch (err) {
+      if (this._state.past !== past) return;
+      Object.assign(past, { loading: false, error: err.message || String(err) });
+    }
+    this._render();
+  }
+
+  /** The History button: the versions of the note instead of the note. */
+  async _history() {
+    const state = this._state;
+    if (state.past || state.session || !state.exists) return;
+    // A tick still being saved belongs in it.
+    await inflight.get(this._targetKey);
+    if (state !== this._state || state.session) return;
+    const past = (state.past = { loading: true });
+    await this._ask(past, { type: "notes_vault/history" });
+  }
+
+  _showVersion(id) {
+    const { versions } = this._state.past;
+    const shown = versions.find((version) => version.id === id);
+    const past = (this._state.past = { versions, shown, loading: true });
+    this._ask(past, { type: "notes_vault/version", version: id });
+  }
+
+  _versions() {
+    const { versions } = this._state.past;
+    this._state.past = { versions };
+    this._render();
+  }
+
+  /** Back to the note, as it is by now. */
+  _closeHistory() {
+    this._state.past = null;
+    this._render();
+    this._refresh();
+  }
+
+  async _restore() {
+    const state = this._state;
+    const { past } = state;
+    if (past?.note === undefined || past.restoring) return;
+    past.restoring = true;
+    past.error = undefined;
+    this._render();
+    pendingSaves += 1;
+    try {
+      // Only over the version that was being read, and with a copy of it in the trash.
+      await this.hass.callWS({ type: "notes_vault/set", note: past.note, mtime: state.mtime ?? null, keep_version: true, ...this._target });
+    } catch (err) {
+      Object.assign(past, {
+        restoring: false,
+        error: err.code === "changed" ? "Not restored: the note changed in the meantime. Close the history to see it as it is now." : `Not restored: ${err.message || err}`,
+      });
+      if (this._state === state) this._render();
+      return;
+    } finally {
+      pendingSaves -= 1;
+    }
+    toast(`Restored the version from ${formatTime(this.hass, past.time)}`);
+    if (this._state === state) this._load();
+  }
+
+  /** What the History button shows: the list, or one version. */
+  _pastBody() {
+    const { past } = this._state;
+    const error = past.error ? `<ha-alert alert-type="error">${escapeHtml(past.error)}</ha-alert>` : "";
+    if (past.shown) {
+      const time = escapeHtml(formatTime(this.hass, past.shown.time));
+      const text = past.loading ? `<ha-spinner size="small"></ha-spinner>` : past.note === undefined ? "" : `<ha-markdown breaks></ha-markdown>`;
+      return `<div class="version">${past.shown.current ? `Current version, from ${time}` : `Version from ${time}`}</div>${error}${text}`;
+    }
+    if (past.loading) return `<ha-spinner size="small"></ha-spinner>`;
+    if (error) return error;
+    if (!past.versions.length) return `<span class="empty">No versions of this note have been logged yet.</span>`;
+    const rows = past.versions.map(({ id, time, added, removed, current }) => {
+      const changes = [added && `${lines(added)} added`, removed && `${lines(removed)} removed`].filter(Boolean).join(", ") || "Lines moved";
+      return row({
+        attrs: `data-version="${escapeHtml(id)}"`,
+        icon: "mdi:history",
+        label: escapeHtml(formatTime(this.hass, time)),
+        sub: current ? `Current version · ${changes}` : changes,
+      });
+    });
+    return `<div class="rows versions">${rows.join("")}</div>`;
+  }
+
   _rename() {
     this._fire("notes-vault-rename", { path: this._state.path });
   }
@@ -1817,6 +1927,7 @@ class NotesVaultNote extends HTMLElement {
     const control = path.find((el) => el.dataset?.action);
     const action = control && !control.hasAttribute("disabled") ? control.dataset.action : null;
     const open = path.find((el) => el.dataset?.open)?.dataset.open;
+    const version = path.find((el) => el.dataset?.version)?.dataset.version;
     const clamped = !anchor && path.some((el) => el.classList?.contains("clamped"));
     if (clamped) {
       // Not on a checkbox or button, nor at the end of dragging a selection.
@@ -1843,6 +1954,8 @@ class NotesVaultNote extends HTMLElement {
       ev.stopPropagation();
       this._fire("hass-more-info", { entityId: null });
       navigate(href);
+    } else if (version) {
+      this._showVersion(version);
     } else if (open) {
       this._fire("notes-vault-open", { path: open });
     } else if (action && this[`_${action}`]) {
@@ -1952,6 +2065,7 @@ class NotesVaultNote extends HTMLElement {
       );
     }
     if (s.error) return "";
+    if (s.past) return this._button("closeHistory", "Close history");
     const hasText = s.note || (this._variant === "panel" && s.template?.body);
     return this._button("edit", hasText ? "Edit" : "Add note");
   }
@@ -1960,7 +2074,7 @@ class NotesVaultNote extends HTMLElement {
   _notices() {
     const s = this._state;
     let html = s.notice ? `<ha-alert alert-type="warning">${escapeHtml(s.notice)}</ha-alert>` : "";
-    if (!s.loading && !s.session && s.canEdit && drafts.has(this._noteKey)) {
+    if (!s.loading && !s.session && !s.past && s.canEdit && drafts.has(this._noteKey)) {
       const button = (action, label) => `<ha-button slot="action" size="s" appearance="plain" data-action="${action}">${label}</ha-button>`;
       html += `<ha-alert alert-type="info">You have an unsaved draft of this note.${button("resume", "Resume")}${button("discard", s.confirmDiscard ? "Discard for good" : "Discard")}</ha-alert>`;
     }
@@ -1999,6 +2113,8 @@ class NotesVaultNote extends HTMLElement {
       body = `${form}${editor}${error}`;
     } else if (s.error) {
       body = `<ha-alert alert-type="error">${escapeHtml(s.error)}</ha-alert>`;
+    } else if (s.past) {
+      body = this._pastBody();
     } else if (s.note || (inPanel && s.template?.body)) {
       const clamp = variant === "card" || variant === "inline";
       body = clamp ? `<div class="clamp"><ha-markdown breaks></ha-markdown></div>` : `<ha-markdown breaks></ha-markdown>`;
@@ -2010,12 +2126,20 @@ class NotesVaultNote extends HTMLElement {
 
     const extra = [];
     let onlyShowAll = false;
-    const menu = this._templateMenu();
-    if (!s.loading && (!s.error || session) && s.canEdit) {
+    const menu = s.past ? "" : this._templateMenu();
+    if (s.past) {
+      if (s.past.shown) {
+        extra.push(this._button("versions", "All versions"));
+        if (!s.past.shown.current && s.past.note !== undefined) {
+          extra.push(this._button("restore", "Restore this version", { appearance: "filled", disabled: s.past.restoring }));
+        }
+      }
+    } else if (!s.loading && (!s.error || session) && s.canEdit) {
       if (inPanel && s.ha) {
         const label = { entity: "Show entity", device: "Go to device", area: "Go to area", integration: "Go to integration" }[s.ha.type];
         extra.push(this._button("openInHa", label));
       }
+      if (s.exists && !session && this._hasHistory) extra.push(this._button("history", "History"));
       // Generated notes are named after what they're about, so only the user's
       // own notes can be renamed.
       if (inPanel && s.exists && !s.ha) extra.push(this._button("rename", "Rename or move"));
@@ -2030,7 +2154,7 @@ class NotesVaultNote extends HTMLElement {
       if (menu) extra.push(menu);
     }
     // Shown once the note turns out not to fit (see _clamp), to whoever reads it.
-    if (!s.loading && !s.error && !session && (variant === "card" || variant === "inline")) {
+    if (!s.loading && !s.error && !session && !s.past && (variant === "card" || variant === "inline")) {
       onlyShowAll = !extra.length;
       extra.push(this._button("showAll", "Show all").replace("<ha-button", "<ha-button hidden"));
     }
@@ -2054,7 +2178,7 @@ class NotesVaultNote extends HTMLElement {
       </ha-card>`;
 
     let backlinks = "";
-    if (inPanel && s.backlinks?.length) {
+    if (inPanel && !s.past && s.backlinks?.length) {
       backlinks = `
         <ha-card header="Linked mentions">
           <div class="rows">${s.backlinks
@@ -2125,11 +2249,12 @@ class NotesVaultNote extends HTMLElement {
     md.hass = this.hass;
     // The panel shows a note as it is on disk, so an untouched template shows too.
     // Read each time: ticking a task changes the note without redrawing.
-    const source = () => s.note || (inPanel ? s.template?.body : "") || "";
+    const { past } = s;
+    const source = () => past?.note ?? (s.note || (inPanel ? s.template?.body : "") || "");
     const missing = new Set();
     const pictures = new Set();
     const content = () =>
-      markBlocks(renderWikilinks(source(), s.links, { inPanel, canBrowse: s.canEdit, notePaths: s.canEdit ? this._notePaths : null, missing, pictures }));
+      markBlocks(renderWikilinks(source(), past?.links ?? s.links, { inPanel, canBrowse: s.canEdit, notePaths: s.canEdit ? this._notePaths : null, missing, pictures }));
     md.content = content();
     if (pictures.size) {
       Promise.allSettled([...pictures].map((name) => pictureUrl(this.hass, name))).then(() => {
@@ -2149,9 +2274,9 @@ class NotesVaultNote extends HTMLElement {
     const options = {
       hass: this.hass,
       // The note as it is now: ticking changes it without redrawing.
-      source: () => s.note,
+      source: () => past?.note ?? s.note,
       missing,
-      onTick: s.canEdit && s.exists && s.note ? (index, checked) => this._tick(index, checked) : null,
+      onTick: !past && s.canEdit && s.exists && s.note ? (index, checked) => this._tick(index, checked) : null,
       announce: (message) => {
         const live = this.shadowRoot.querySelector(".live");
         if (live) live.textContent = message;

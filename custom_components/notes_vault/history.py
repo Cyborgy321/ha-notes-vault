@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 #: Text is logged. Pictures and attached files aren't: a log keeps every version, and
@@ -46,6 +47,8 @@ _VERBS = {"A": "Add", "D": "Delete", "R": "Rename"}
 _STALE_LOCK = 600
 _TIMEOUT = 600
 _MAX_LISTED = 200
+#: How far back the versions of one note go.
+_MAX_VERSIONS = 200
 
 
 class HistoryError(Exception):
@@ -71,6 +74,15 @@ def _describe(changes: list[tuple[str, ...]]) -> str:
     return f"{verb} {len(lines)} files\n\n{listed}"
 
 
+@dataclass(slots=True)
+class Version:
+    """A file as it was at one entry in the log."""
+
+    id: str
+    time: str
+    data: bytes
+
+
 class History:
     """The log of one vault."""
 
@@ -78,7 +90,7 @@ class History:
         """Set up the log. Nothing is created until something is recorded."""
         self.git_dir = git_dir
 
-    def _git(self, root: Path, *args: str, text: str = "", when: str = "") -> str:
+    def _git(self, root: Path, *args: str, text: str = "", when: str = "") -> bytes:
         # Neither the user's settings nor another repository's have a say in this one.
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
         env |= {
@@ -102,7 +114,7 @@ class History:
                 command,
                 cwd=root,
                 env=env,
-                input=text.encode(),
+                input=text.encode(errors="surrogateescape"),
                 capture_output=True,
                 timeout=_TIMEOUT,
                 check=False,
@@ -113,7 +125,7 @@ class History:
             raise HistoryError(str(err)) from err
         if done.returncode:
             raise HistoryError(done.stderr.decode(errors="replace").strip())
-        return done.stdout.decode(errors="replace")
+        return done.stdout
 
     def _prepare(self, root: Path) -> None:
         """Create the repository, or clear what a power cut left behind."""
@@ -148,7 +160,7 @@ class History:
         out = self._git(
             root, "diff", "--cached", "--name-status", "-z", "--find-renames"
         )
-        parts = iter(out.split("\0"))
+        parts = iter(out.decode(errors="replace").split("\0"))
         changes = [
             (status, *(next(parts) for _ in range(2 if status[0] in "RC" else 1)))
             for status in parts
@@ -164,3 +176,34 @@ class History:
             when=when,
         )
         return message
+
+    def versions(self, root: Path, path: str) -> list[Version]:
+        """Return the versions of a file, the newest first, renames followed."""
+        if (
+            not (self.git_dir / "refs" / "heads" / "main").is_file()
+            and not (self.git_dir / "packed-refs").is_file()
+        ):
+            return []
+        out = self._git(
+            root,
+            *("--literal-pathspecs", "log", "--follow", f"-{_MAX_VERSIONS}"),
+            *("--format=%x01%H%x00%aI", "--name-status", "-z", "--", path),
+        )
+        found = []
+        for entry in out.decode(errors="surrogateescape").split("\1")[1:]:
+            commit, when, *rest = (part.strip("\n") for part in entry.split("\0"))
+            status, *paths = [part for part in rest if part]
+            if status != "D":
+                found.append((commit, when, paths[-1]))
+        if not found:
+            return []
+        wanted = "".join(f"{commit}:{name}\n" for commit, _, name in found)
+        blobs = self._git(root, "cat-file", "--batch", text=wanted)
+        versions = []
+        at = 0
+        for commit, when, _ in found:
+            end = blobs.index(b"\n", at)
+            size = int(blobs[at:end].rsplit(b" ", 1)[1])
+            versions.append(Version(commit, when, blobs[end + 1 : end + 1 + size]))
+            at = end + size + 2
+        return versions

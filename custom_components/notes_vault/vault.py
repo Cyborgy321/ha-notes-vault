@@ -211,6 +211,11 @@ def image_suffix(data: bytes) -> str | None:
     return None
 
 
+def decode(data: bytes) -> str:
+    """Return the text of a file, whatever wrote it."""
+    return data.decode("utf-8", errors=_DECODE_ERRORS)
+
+
 def parse_note(text: str) -> Note:
     """Split Markdown into frontmatter and body."""
     text = text.removeprefix("\ufeff")
@@ -438,7 +443,7 @@ class Vault:
 
     def read_text(self, path: str) -> str:
         """Read a text file."""
-        return self.read_bytes(path).decode("utf-8", errors=_DECODE_ERRORS)
+        return decode(self.read_bytes(path))
 
     def _writable(self, path: str, make_parents: bool) -> Path:
         """Return where a file goes, once it can go there."""
