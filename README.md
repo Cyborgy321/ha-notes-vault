@@ -57,7 +57,7 @@ Notes Vault gives Home Assistant a notes vault, with a generated note for every 
   </tr>
 </table>
 
-- **A Notes panel** in the sidebar: the whole vault as a tree, with search, backlinks, and folders you can create, rename, move and delete. Administrators only, since the vault can hold anything.
+- **A Notes panel** in the sidebar: the whole vault as a tree, with search, backlinks, and folders you can create, rename, move and delete. Move your own notes and folders with **Rename or move**, or drag them onto a folder with a mouse. Administrators only, since the vault can hold anything.
 - **Notes where you need them:** in every entity's more-info dialog, on device and area pages, and in the automation, script and scene editors. Wikilinks open the entity, device, area or note they point at.
 - **An editor like Obsidian's.** Markdown renders as you write it, and the syntax shows only on the line you're editing. Type `[[` to link a note, an entity, a device or an area.
 - **Reading first.** Every note opens in a reading view, with **Edit** at the top. There are [two ways to write](#reading-and-editing).

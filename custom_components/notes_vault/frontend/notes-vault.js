@@ -570,11 +570,12 @@ const STYLE = `
  * One clickable list row. Built from plain elements: Home Assistant's own list items
  * are internal and 2026.11 stopped registering `ha-list-item`.
  */
-const row = ({ attrs, icon, label, sub, active, indent = 0 }) => `
-  <button type="button" class="row${active ? " active" : ""}" ${attrs}${indent ? ` style="padding-left: min(${16 + indent * 20}px, 40%)"` : ""}>
+/** `drag` makes it a div: Firefox drags no buttons. The panel gives it a button's keys. */
+const row = ({ attrs, icon, label, sub, active, indent = 0, drag = false }) => `
+  <${drag ? `div role="button" tabindex="0" draggable="true"` : `button type="button"`} class="row${active ? " active" : ""}" ${attrs}${indent ? ` style="padding-left: min(${16 + indent * 20}px, 40%)"` : ""}>
     ${icon ? `<ha-icon icon="${icon}"></ha-icon>` : ""}
     <span class="text"><span>${label}</span>${sub != null ? `<span class="sub">${sub}</span>` : ""}</span>
-  </button>`;
+  </${drag ? "div" : "button"}>`;
 
 const NOTE_FIELD = { name: "note", selector: { text: { multiline: true } } };
 const BLANK = "__blank__";
@@ -1192,6 +1193,14 @@ class NotesVaultNote extends HTMLElement {
     return session.exists ? "Saved" : "";
   }
 
+  /** Save and stop editing, before the file moves. False if something can't be saved. */
+  async settle() {
+    await this._ticks?.chain;
+    await inflight.get(this._targetKey);
+    await this._done();
+    return !this._state.session;
+  }
+
   /** Throw away what's unsaved and load the note as it is now. */
   _reload() {
     clearTimeout(this._timer);
@@ -1512,7 +1521,7 @@ class NotesVaultNote extends HTMLElement {
       }
       // Generated notes are named after what they're about, so only the user's
       // own notes can be renamed.
-      if (inPanel && s.exists && !s.ha) extra.push(this._button("rename", "Rename"));
+      if (inPanel && s.exists && !s.ha) extra.push(this._button("rename", "Rename or move"));
       if (inPanel && s.exists && !s.ha) {
         extra.push(
           this._button("delete", s.confirmDelete ? "Delete for good" : "Delete", {
@@ -1739,6 +1748,9 @@ const PANEL_STYLE = `
   .row .text { display: flex; flex-direction: column; min-width: 0; }
   .row .text > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .row .sub { color: var(--secondary-text-color); font-size: var(--ha-font-size-s, 12px); }
+  .row.drop { background: rgba(var(--rgb-primary-color), 0.2); outline: 2px solid var(--primary-color); outline-offset: -2px; }
+  .top-level { flex: none; border-top: 1px solid var(--divider-color); }
+  .top-level[hidden] { display: none; }
 `;
 
 /** The vault itself in a folder picker, which ignores an option with an empty value. */
@@ -1838,6 +1850,9 @@ class NotesVaultPanel extends HTMLElement {
           <div class="sidebar">
             <ha-input-search appearance="outlined" placeholder="Search notes" with-clear></ha-input-search>
             <div class="list"></div>
+            <div class="row top-level" data-folder="" hidden>
+              <ha-icon icon="mdi:folder-home-outline"></ha-icon><span class="text"><span>Move to top level</span></span>
+            </div>
           </div>
           <div class="main"></div>
         </div>
@@ -1845,6 +1860,7 @@ class NotesVaultPanel extends HTMLElement {
     const search = this.shadowRoot.querySelector("ha-input-search");
     search.addEventListener("input", (ev) => this._onSearch(ev.target.value ?? search.value));
     this.shadowRoot.addEventListener("click", (ev) => this._onClick(ev));
+    this._initDrag(this.shadowRoot.querySelector(".sidebar"));
     this.shadowRoot.addEventListener("notes-vault-open", (ev) => {
       ev.stopPropagation();
       this._go({ path: ev.detail.path });
@@ -2008,7 +2024,7 @@ class NotesVaultPanel extends HTMLElement {
           <ha-button size="s" appearance="plain" data-action="newNote">New note here</ha-button>
           <ha-button size="s" appearance="plain" data-action="newFolder">New folder here</ha-button>
           <span class="spacer"></span>
-          ${locked ? "" : `<ha-button size="s" appearance="plain" data-action="renameFolder">Rename</ha-button>`}
+          ${locked ? "" : `<ha-button size="s" appearance="plain" data-action="renameFolder">Rename or move</ha-button>`}
           ${locked ? "" : `<ha-button size="s" appearance="${this._confirmDelete && empty ? "filled" : "plain"}" variant="danger" data-action="deleteFolder">${this._confirmDelete && empty ? "Delete for good" : "Delete"}</ha-button>`}
         </div>
       </ha-card>`;
@@ -2078,8 +2094,8 @@ class NotesVaultPanel extends HTMLElement {
 
   _renameForm(path, isFolder) {
     this._openForm({
-      title: isFolder ? "Rename folder" : "Rename note",
-      submit: "Rename",
+      title: isFolder ? "Rename or move folder" : "Rename or move note",
+      submit: "Save",
       data: { name: isFolder ? baseName(path) : baseName(path).replace(/\.md$/, ""), folder: parentOf(path) },
       excludeFolder: isFolder ? path : null,
       run: async ({ name, folder }) => {
@@ -2190,11 +2206,7 @@ class NotesVaultPanel extends HTMLElement {
     } else if (folder !== undefined) {
       if (this._expanded.has(folder)) this._expanded.delete(folder);
       else this._expanded.add(folder);
-      try {
-        localStorage.setItem("notes-vault-expanded", JSON.stringify([...this._expanded]));
-      } catch (err) {
-        // Private mode: the tree just won't remember.
-      }
+      this._saveExpanded();
       // With one pane its page would cover what was just opened.
       if (this.hasAttribute("narrow")) this._renderList();
       else this._go({ folder });
@@ -2203,11 +2215,119 @@ class NotesVaultPanel extends HTMLElement {
     }
   }
 
+  _saveExpanded() {
+    try {
+      localStorage.setItem("notes-vault-expanded", JSON.stringify([...this._expanded]));
+    } catch (err) {
+      // Private mode: the tree just won't remember.
+    }
+  }
+
+  // -- Dragging ------------------------------------------------------------------
+
+  /** Notes and folders in the tree drag onto another folder, or onto the top level. */
+  _initDrag(sidebar) {
+    const topLevel = sidebar.querySelector(".top-level");
+    const mark = (el) => {
+      for (const old of sidebar.querySelectorAll(".drop")) if (old !== el) old.classList.remove("drop");
+      el?.classList.add("drop");
+    };
+    const targetOf = (ev) => {
+      const el = this._drag && ev.target.closest("[data-folder]");
+      return el && this._canMove(this._drag, el.dataset.folder) ? el : null;
+    };
+    sidebar.addEventListener("keydown", (ev) => {
+      if ((ev.key !== "Enter" && ev.key !== " ") || !ev.target.matches("div.row[role=button]")) return;
+      ev.preventDefault();
+      if (!ev.repeat) ev.target.click();
+    });
+    sidebar.addEventListener("dragstart", (ev) => {
+      const el = ev.target.closest?.("[draggable=true]");
+      if (!el) return;
+      const { file, folder } = el.dataset;
+      this._drag = { path: file ?? folder, isFolder: file === undefined };
+      ev.dataTransfer.effectAllowed = "move";
+      // A type of its own, so nothing is pasted where text can be dropped.
+      ev.dataTransfer.setData("application/x-notes-vault", this._drag.path);
+      // Not at once: Chrome gives up on a drag when the page changes as it starts.
+      setTimeout(() => {
+        topLevel.hidden = !this._drag || !parentOf(this._drag.path);
+      });
+    });
+    sidebar.addEventListener("dragover", (ev) => {
+      const el = targetOf(ev);
+      mark(el);
+      if (!el) return;
+      ev.preventDefault();
+      ev.dataTransfer.dropEffect = "move";
+    });
+    sidebar.addEventListener("dragleave", (ev) => {
+      // By position: moving between two rows fires this too, not always saying where to.
+      const box = sidebar.getBoundingClientRect();
+      const inside = ev.clientX > box.left && ev.clientX < box.right && ev.clientY > box.top && ev.clientY < box.bottom;
+      if (!inside) mark(null);
+    });
+    sidebar.addEventListener("drop", (ev) => {
+      const el = targetOf(ev);
+      if (!el) return;
+      ev.preventDefault();
+      this._moveTo(this._drag, el.dataset.folder);
+    });
+    sidebar.addEventListener("dragend", () => {
+      this._drag = null;
+      topLevel.hidden = true;
+      mark(null);
+      this._renderList();
+    });
+  }
+
+  _canMove({ path, isFolder }, folder) {
+    if (parentOf(path) === folder) return false;
+    return !isFolder || (folder !== path && !folder.startsWith(`${path}/`));
+  }
+
+  async _moveTo({ path, isFolder }, folder) {
+    const to = [folder, baseName(path)].filter(Boolean).join("/");
+    /** Where something is after the move, or null if it isn't part of it. */
+    const moved = (p) => {
+      if (p === path) return to;
+      return isFolder && p?.startsWith(`${path}/`) ? to + p.slice(path.length) : null;
+    };
+    const note = moved(this._path) && this.shadowRoot.querySelector(".main notes-vault-note");
+    // Nothing typed or ticked in it until it's open from its new place.
+    if (note) note.inert = true;
+    try {
+      // A save still to come would write a note back where it was: the open one's, or
+      // that of one just left, whose pictures may still be uploading.
+      const settled = !note || (await note.settle());
+      await Promise.allSettled([...inflight.values()]);
+      if (!settled || [...drafts.keys()].some(moved)) {
+        toast("Not moved: there are changes that aren't saved. Open the note to sort them out first.");
+        return;
+      }
+      await this._hass.callWS({ type: "notes_vault/move", path, to });
+      this._expanded = new Set([...this._expanded].map((f) => moved(f) ?? f));
+      if (folder) this._expanded.add(folder);
+      this._saveExpanded();
+      toast(`Moved to ${folder || "the top level"}`);
+      const openPath = moved(this._path);
+      const openFolder = moved(this._folder);
+      await this._loadTree();
+      if (openPath && moved(this._path) === openPath) this._go({ path: openPath });
+      else if (openFolder && moved(this._folder) === openFolder) this._go({ folder: openFolder });
+    } catch (err) {
+      toast(`Not moved: ${err.message || err}`);
+    } finally {
+      if (note) note.inert = false;
+    }
+  }
+
   // -- Tree ----------------------------------------------------------------------
 
   _renderList() {
     const list = this.shadowRoot.querySelector(".list");
-    if (!list) return;
+    // Not under a drag, which ends without a word if its row goes. Drawn after it.
+    if (!list || this._drag) return;
     if (this._treeError) {
       list.innerHTML = `<ha-alert alert-type="error">${escapeHtml(this._treeError)}</ha-alert>`;
       return;
@@ -2240,6 +2360,8 @@ class NotesVaultPanel extends HTMLElement {
     const folders = this._allFolders().filter((f) => parentOf(f) === folder);
     const files = this._notes.filter((n) => parentOf(n.path) === folder);
     const rows = [];
+    // By mouse only: on a touch screen a long press would start a drag.
+    const mouse = window.matchMedia("(pointer: fine)").matches;
     for (const full of folders) {
       const open = this._expanded.has(full);
       const name = escapeHtml(baseName(full));
@@ -2249,6 +2371,7 @@ class NotesVaultPanel extends HTMLElement {
         label: name,
         active: full === this._folder,
         indent: depth,
+        drag: mouse && !this._isLocked(full),
       });
       rows.push(`
         <div class="folder">${button}
@@ -2267,6 +2390,8 @@ class NotesVaultPanel extends HTMLElement {
           label: escapeHtml(label(note)),
           active: note.path === this._path,
           indent: depth,
+          // Generated notes have a name of their own, and a place that goes with it.
+          drag: mouse && !note.name,
         }),
       );
     }
