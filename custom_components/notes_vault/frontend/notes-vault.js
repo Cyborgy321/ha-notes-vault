@@ -933,7 +933,13 @@ class NotesVaultNote extends HTMLElement {
   async _delete() {
     if (!this._state.confirmDelete) {
       this._state.confirmDelete = true;
-      this._render();
+      // Only the button: rendering the note again would send a long one back to the
+      // top, with this button out of sight below.
+      const button = this.shadowRoot.querySelector('[data-action="delete"]');
+      if (button) {
+        button.textContent = "Delete for good";
+        button.setAttribute("appearance", "filled");
+      }
       return;
     }
     const state = this._state;
