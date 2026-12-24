@@ -987,6 +987,125 @@ const decorateMarkdown = (root, { hass, source, missing, onTick, announce }) => 
   }
 };
 
+/** More work than this to compare two texts, and what's between the changes counts as one. */
+const MAX_COMPARED = 10_000_000;
+
+/** The steps from one list to another, as [kind, item]: "same", "removed" or "added". */
+const compare = (a, b) => {
+  let start = 0;
+  let end = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
+  while (end < a.length - start && end < b.length - start && a[a.length - 1 - end] === b[b.length - 1 - end]) end += 1;
+  const n = a.length - start - end;
+  const m = b.length - start - end;
+  const steps = a.slice(0, start).map((item) => ["same", item]);
+  let i = 0;
+  let j = 0;
+  if (n && m && n * m <= MAX_COMPARED) {
+    // The longest common part of what's left of both, from each pair of places on.
+    const width = m + 1;
+    const common = new Uint32Array((n + 1) * width);
+    for (let x = n - 1; x >= 0; x -= 1) {
+      for (let y = m - 1; y >= 0; y -= 1) {
+        common[x * width + y] =
+          a[start + x] === b[start + y]
+            ? common[(x + 1) * width + y + 1] + 1
+            : Math.max(common[(x + 1) * width + y], common[x * width + y + 1]);
+      }
+    }
+    while (i < n && j < m) {
+      if (a[start + i] === b[start + j]) {
+        steps.push(["same", a[start + i]]);
+        i += 1;
+        j += 1;
+      } else if (common[(i + 1) * width + j] >= common[i * width + j + 1]) {
+        steps.push(["removed", a[start + i]]);
+        i += 1;
+      } else {
+        steps.push(["added", b[start + j]]);
+        j += 1;
+      }
+    }
+  }
+  for (; i < n; i += 1) steps.push(["removed", a[start + i]]);
+  for (; j < m; j += 1) steps.push(["added", b[start + j]]);
+  return steps.concat(a.slice(a.length - end).map((item) => ["same", item]));
+};
+
+const words = (line) => line.match(/[\p{L}\p{N}\p{M}_]+|\s+|[^\p{L}\p{N}\p{M}_\s]/gu) || [];
+
+/** Both sides of an edited line with the edit marked, or null if they're different lines. */
+const markWords = (before, after) => {
+  const steps = compare(before, after);
+  const kept = steps.reduce((sum, [kind, word]) => sum + (kind === "same" ? word.trim().length : 0), 0);
+  const length = (list) => list.join("").replace(/\s/g, "").length;
+  if (!kept || kept * 2 < Math.min(length(before), length(after))) return null;
+  const side = (changed) =>
+    steps
+      .filter(([kind]) => kind === "same" || kind === changed)
+      .map(([kind, word]) => (kind === "same" ? escapeHtml(word) : `<mark>${escapeHtml(word)}</mark>`))
+      .join("")
+      .replaceAll("</mark><mark>", "");
+  return [side("removed"), side("added")];
+};
+
+/** Unchanged lines shown around a change. */
+const CONTEXT = 2;
+
+/** What changed from one text to the next, line by line. */
+const changesHtml = (before, after) => {
+  const steps = compare(before.split("\n"), after.split("\n"));
+  const line = (kind, html) => {
+    const [sign, said] = { same: ["", ""], removed: ["−", "Removed: "], added: ["+", "Added: "] }[kind];
+    return `<div class="line ${kind}"><span class="sign" aria-hidden="true">${sign}</span><span class="line-text">${said ? `<span class="said">${said}</span>` : ""}${html}</span></div>`;
+  };
+  let html = "";
+  // Shared by all lines, so that a long note written anew doesn't hold up the page.
+  let budget = MAX_COMPARED;
+  for (let i = 0; i < steps.length; ) {
+    let end = i;
+    if (steps[i][0] === "same") {
+      while (end < steps.length && steps[end][0] === "same") end += 1;
+      const from = i ? i + CONTEXT : i;
+      const to = end < steps.length ? end - CONTEXT : end;
+      for (let k = i; k < end; k += 1) {
+        // One line takes no more room than saying that it's left out.
+        if (k === from && to - from > 1) {
+          html += `<div class="skipped">${to - from} unchanged lines</div>`;
+          k = to;
+          if (k >= end) break;
+        }
+        html += line("same", escapeHtml(steps[k][1]));
+      }
+    } else {
+      while (end < steps.length && steps[end][0] !== "same") end += 1;
+      const of = (kind) => steps.slice(i, end).filter((step) => step[0] === kind).map((step) => step[1]);
+      const removed = of("removed");
+      const added = of("added");
+      const left = removed.map(escapeHtml);
+      const right = added.map(escapeHtml);
+      // An edited line is found among the added ones by what it still has in common.
+      const from = removed.map(words);
+      const to = added.map(words);
+      let next = 0;
+      for (let x = 0; x < from.length && budget > 0; x += 1) {
+        for (let y = next; y < to.length; y += 1) {
+          budget -= (from[x].length + 1) * (to[y].length + 1);
+          if (budget <= 0) break;
+          const marked = markWords(from[x], to[y]);
+          if (!marked) continue;
+          [left[x], right[y]] = marked;
+          next = y + 1;
+          break;
+        }
+      }
+      html += left.map((text) => line("removed", text)).join("") + right.map((text) => line("added", text)).join("");
+    }
+    i = end;
+  }
+  return `<div class="changes">${html}</div>`;
+};
+
 const STYLE = `
   ${FILE_STYLE}
   ${DIAGRAM_STYLE}
@@ -1035,6 +1154,23 @@ const STYLE = `
   .rows { display: flex; flex-direction: column; padding: 4px 0; }
   .versions { margin: 0 -16px; max-height: 60vh; overflow-y: auto; }
   .version { color: var(--secondary-text-color); }
+  .changes { border: 1px solid var(--divider-color); border-radius: 8px; overflow: hidden; line-height: 1.5; }
+  .line { display: flex; min-height: 1.5em; padding: 1px 8px 1px 0; }
+  .sign { flex: none; width: 24px; text-align: center; user-select: none; -webkit-user-select: none; }
+  .line-text { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .line.same { color: var(--secondary-text-color); }
+  .line.added { --nv-change: var(--success-color, #43a047); }
+  .line.removed { --nv-change: var(--error-color, #db4437); }
+  .line.added, .line.removed {
+    background: color-mix(in srgb, var(--nv-change) 14%, transparent); box-shadow: inset 3px 0 var(--nv-change);
+  }
+  .line mark { color: inherit; border-radius: 3px; background: color-mix(in srgb, var(--nv-change) 40%, transparent); }
+  .line.removed mark { text-decoration: line-through; }
+  .said { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .skipped {
+    padding: 4px 24px; color: var(--secondary-text-color); background: var(--secondary-background-color);
+    font-size: var(--ha-font-size-s, 12px);
+  }
   .row {
     display: flex; align-items: center; gap: 16px; width: 100%; box-sizing: border-box;
     min-height: 48px; padding: 8px 16px; border: none; background: none; cursor: pointer;
@@ -1811,10 +1947,12 @@ class NotesVaultNote extends HTMLElement {
   // -- Past versions ---------------------------------------------------------------
 
   /** Ask for something about the past versions, and show it unless they were left. */
-  async _ask(past, message) {
+  async _ask(past, message, before) {
     this._render();
     try {
-      const result = await this.hass.callWS({ ...message, ...this._target });
+      const ask = (more) => this.hass.callWS({ ...message, ...more, ...this._target });
+      const [result, older] = await Promise.all([ask(), before && ask({ version: before.id })]);
+      if (older) result.before = older.note;
       if (this._state.past !== past) return;
       Object.assign(past, result, { loading: false });
     } catch (err) {
@@ -1837,14 +1975,26 @@ class NotesVaultNote extends HTMLElement {
 
   _showVersion(id) {
     const { versions } = this._state.past;
-    const shown = versions.find((version) => version.id === id);
-    const past = (this._state.past = { versions, shown, loading: true });
-    this._ask(past, { type: "notes_vault/version", version: id });
+    const at = versions.findIndex((version) => version.id === id);
+    // The first version has nothing to be compared with, so it's shown whole.
+    const older = versions[at + 1];
+    const past = (this._state.past = { versions, shown: versions[at], older, whole: !older, loading: true });
+    this._ask(past, { type: "notes_vault/version", version: id }, older);
   }
 
   _versions() {
     const { versions } = this._state.past;
     this._state.past = { versions };
+    this._render();
+  }
+
+  _showWhole() {
+    this._state.past.whole = true;
+    this._render();
+  }
+
+  _showChanges() {
+    this._state.past.whole = false;
     this._render();
   }
 
@@ -1886,8 +2036,11 @@ class NotesVaultNote extends HTMLElement {
     const error = past.error ? `<ha-alert alert-type="error">${escapeHtml(past.error)}</ha-alert>` : "";
     if (past.shown) {
       const time = escapeHtml(formatTime(this.hass, past.shown.time));
-      const text = past.loading ? `<ha-spinner size="small"></ha-spinner>` : past.note === undefined ? "" : `<ha-markdown breaks></ha-markdown>`;
-      return `<div class="version">${past.shown.current ? `Current version, from ${time}` : `Version from ${time}`}</div>${error}${text}`;
+      let text = "";
+      if (past.loading) text = `<ha-spinner size="small"></ha-spinner>`;
+      else if (past.note !== undefined) text = past.whole ? `<ha-markdown breaks></ha-markdown>` : changesHtml(past.before, past.note);
+      const compared = past.whole ? "" : `. Changes since ${escapeHtml(formatTime(this.hass, past.older.time))}:`;
+      return `<div class="version">${past.shown.current ? `Current version, from ${time}` : `Version from ${time}`}${compared}</div>${error}${text}`;
     }
     if (past.loading) return `<ha-spinner size="small"></ha-spinner>`;
     if (error) return error;
@@ -2131,6 +2284,9 @@ class NotesVaultNote extends HTMLElement {
     if (s.past) {
       if (s.past.shown) {
         extra.push(this._button("versions", "All versions"));
+        if (s.past.older && s.past.note !== undefined) {
+          extra.push(s.past.whole ? this._button("showChanges", "Show changes") : this._button("showWhole", "Show whole note"));
+        }
         if (!s.past.shown.current && s.past.note !== undefined) {
           extra.push(this._button("restore", "Restore this version", { appearance: "filled", disabled: s.past.restoring }));
         }

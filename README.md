@@ -195,7 +195,7 @@ Every change to a note is recorded in a Git repository on your Home Assistant, w
 - **Deleted text stays in the log.** To erase it all, delete that folder; a new log starts with the next change.
 - It doesn't say which person made a change, only what changed and when.
 
-**History**, at the bottom of a note, lists its versions. Open one to read it, and **Restore this version** to bring its text back. That's a change like any other: the text it replaces stays in the log and goes to the trash too, and properties and links in other notes stay as they are. It goes back up to 200 entries, and past renames. Administrators only, since a version can hold something that was taken out for a reason. For a deleted note, look in `.trash/` or use the terminal.
+**History**, at the bottom of a note, lists its versions. Open one to see what changed in it: added lines are green, removed lines are red, and the edited words in a line are marked. **Show whole note** shows the note as it was, and **Restore this version** brings its text back. That's a change like any other: the text it replaces stays in the log and goes to the trash too, and properties and links in other notes stay as they are. It goes back up to 200 entries, and past renames. Administrators only, since a version can hold something that was taken out for a reason. For a deleted note, look in `.trash/` or use the terminal.
 
 You can also read it from a terminal on Home Assistant, such as the Terminal & SSH app:
 
