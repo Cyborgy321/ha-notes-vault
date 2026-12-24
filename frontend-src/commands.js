@@ -8,6 +8,7 @@ import { startCompletion } from "@codemirror/autocomplete";
 import { isolateHistory } from "@codemirror/commands";
 import { ensureSyntaxTree, syntaxTree } from "@codemirror/language";
 import { EditorSelection } from "@codemirror/state";
+import { calloutAt } from "./blocks.js";
 
 const tree = (state) => ensureSyntaxTree(state, state.doc.length, 200) || syntaxTree(state);
 
@@ -419,6 +420,16 @@ export const toggleQuote = (view) => {
   return applyPrefixes(view, specs, zones);
 };
 
+/** The callout a position is in, the innermost one, with the quote that it is. */
+const calloutAround = (state, pos) => {
+  const line = state.doc.lineAt(pos);
+  for (let node = tree(state).resolveInner(line.to, -1); node; node = node.parent) {
+    const callout = node.name === "Blockquote" && calloutAt(state, node);
+    if (callout) return { ...callout, quote: node };
+  }
+  return null;
+};
+
 // -------------------------------------------------------------- block inserts
 
 const blank = (state, n) =>
@@ -469,6 +480,54 @@ const insertBlock = (view, text, select) => {
 
 export const insertTable = (view) =>
   insertBlock(view, "| Column 1 | Column 2 |\n| --- | --- |\n|  |  |", [2, 10]);
+
+const DIAGRAM = "```mermaid\nflowchart LR\n  A[Start] --> B[Finish]\n```";
+
+/** A small diagram to go on from, with its first box's text selected. */
+export const insertDiagram = (view) => {
+  const at = DIAGRAM.indexOf("Start");
+  return insertBlock(view, DIAGRAM, [at, at + 5]);
+};
+
+/** Put the lines in a callout, or take away the one the cursor is in. */
+export const toggleCallout = (view) => {
+  const { state } = view;
+  const { doc } = state;
+  const range = state.selection.main;
+  const inside = calloutAround(state, range.head);
+  if (inside) {
+    const { quote, from, to, title, line } = inside;
+    // How many quotes this one is in, each with a mark of its own on every line.
+    const depth = doc.sliceString(line.from, quote.from).split(">").length - 1;
+    const mark = new RegExp(`^((?:\\s*>){${depth}}\\s*)>[ \\t]?`);
+    const changes = [];
+    const last = doc.lineAt(quote.to).number;
+    for (let n = line.number; n <= last; n++) {
+      const current = doc.line(n);
+      if (n === line.number) {
+        // A line that only said what kind it was goes altogether.
+        const bare = /^[\s>]*$/.test(doc.sliceString(current.from, quote.from));
+        if (title || last === n || !bare) changes.push({ from: quote.from, to: title ? to : current.to });
+        else changes.push({ from: current.from, to: current.to + 1 });
+        continue;
+      }
+      const match = mark.exec(current.text);
+      if (match) changes.push({ from: current.from + match[1].length, to: current.from + match[0].length });
+    }
+    apply(view, { changes });
+    return true;
+  }
+  const lines = wholeBlocks(state, blocks(state));
+  const first = lines[0];
+  const last = lines[lines.length - 1];
+  const body = doc.sliceString(first.from, last.to).split("\n");
+  // A plain quote becomes the callout, rather than one inside it.
+  const quoted = body.every((text) => /^\s*>/.test(text));
+  const text = ["> [!note]", ...body.map((l) => (quoted ? l : `> ${l}`))].join("\n");
+  const { change, start } = placeBlock(state, first, last, text);
+  apply(view, { changes: change, selection: { anchor: start + text.length } });
+  return true;
+};
 
 export const insertDivider = (view) => insertBlock(view, "---", "after");
 
@@ -590,7 +649,8 @@ export const activeFormats = (state) => {
   on.bullet = info.type === "bullet";
   on.ordered = info.type === "ordered";
   on.task = info.type === "task";
-  on.quote = info.quote !== "";
+  on.callout = !!calloutAround(state, range.head);
+  on.quote = info.quote !== "" && !on.callout;
   on.heading = info.type === "heading" ? info.marker.trim().length : 0;
   return on;
 };

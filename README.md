@@ -92,6 +92,10 @@ The editor has two modes, remembered per browser:
 - Files are part of every Home Assistant backup, so large ones make backups larger.
 - A proxy or tunnel in front of Home Assistant can have a lower limit than 1 GB. On your home network there's only this one.
 
+**Callouts** are coloured boxes for warnings, tips and the like, written the way Obsidian does: `> [!warning] Turn off the mains first`. The callout button in the toolbar puts the selected lines in one, and clicking its icon in the editor picks another kind. `> [!tip]-` starts folded in the reading view, and `> [!tip]+` starts open.
+
+**Diagrams** are [Mermaid](https://mermaid.js.org/intro/) code blocks, drawn in your theme's colours. The diagram button starts one. In Formatted mode, click a diagram to edit its text, with the drawing below keeping up as you type.
+
 The width button at the top of the panel switches between a normal, a wide and a full-width note. Your choice is remembered per browser.
 
 In the reading view you can copy code blocks and table cells. Administrators can also tick tasks, and follow a link to a missing note to create it.

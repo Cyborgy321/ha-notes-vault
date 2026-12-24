@@ -99,6 +99,8 @@ Link with wikilinks, the way the user does. Bare names resolve: `[[light.kitchen
 
 `![[boiler-manual-1a2b3c4d5e6f7a8b.pdf|Boiler manual.pdf]]` is a file the user attached, for downloading in Home Assistant. Keep it too, for the same reason. You can't read it with these actions: ask the user for what's in it.
 
+Two blocks beyond plain Markdown are drawn in Home Assistant and Obsidian alike. A callout, `> [!warning] Title` with the text on the `> ` lines below, suits what mustn't be missed (kinds: note, info, tip, success, question, warning, danger, failure, bug, todo, example, abstract, quote). A ```` ```mermaid ```` code block draws a diagram, for wiring, a network or how automations depend on each other. Use them sparingly, and quote any label with brackets in it: `A["Relay (GPIO 4)"]`.
+
 **To look at a picture,** call `get_image` with its name. The answer has a `url` that needs no login and works for 5 minutes; download it to a file and open that with your image viewing tool. If the `url` can't be reached from where you are, or is empty, put `path` after the address you use for Home Assistant. If you can't open addresses at all, say you can't see the picture instead of guessing what it shows. Don't write the address in a note: it stops working.
 
 **To add one,** call `add_image` with a `url` Home Assistant can reach, and a `name` that says what it shows. Then put the `link` it returns in the note yourself, with `set_note` and `append: true`: adding a picture doesn't put it in any note. Use Base64 `data` only for small pictures, well under 3 MB: Home Assistant drops the connection on bigger messages. With an administrator's access token you can also send a file from disk, and get back its `name`:

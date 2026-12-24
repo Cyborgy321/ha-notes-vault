@@ -48,6 +48,7 @@ import {
   pictureWidth,
   solidPictures,
 } from "./images.js";
+import { decorateCallout, diagrams } from "./blocks.js";
 import { arrangeTheme, createArrange, selectedPicture } from "./arrange.js";
 import { redrawTables, tables } from "./table.js";
 import { createToolbar } from "./toolbar.js";
@@ -196,7 +197,7 @@ const activeLines = (view) => {
   return lines;
 };
 
-const buildDecorations = (view, resolveLink, drawPicture, drawFile) => {
+const buildDecorations = (view, resolveLink, drawPicture, drawFile, looks) => {
   const { state } = view;
   const doc = state.doc;
   const active = activeLines(view);
@@ -234,6 +235,9 @@ const buildDecorations = (view, resolveLink, drawPicture, drawFile) => {
             if (!isActive(node.from)) decorations.push(hide.range(node.from, node.to));
             return;
           }
+          case "Blockquote":
+            if (looks) decorateCallout(state, node, { from, to }, looks, isActive, decorations);
+            return;
           case "QuoteMark": {
             lineClass(node.from, "cm-np-quote");
             if (isActive(node.from)) return;
@@ -347,13 +351,14 @@ const buildDecorations = (view, resolveLink, drawPicture, drawFile) => {
 
 /**
  * `drawPicture(name, width, selected)` is the widget for a picture, and
- * `drawFile(link, name, label)` fills in the link that shows a file.
+ * `drawFile(link, name, label)` fills in the link that shows a file. `looks` says
+ * what kinds of callout look like.
  */
-const livePreview = (resolveLink, drawPicture, drawFile) =>
+const livePreview = (resolveLink, drawPicture, drawFile, looks) =>
   ViewPlugin.fromClass(
     class {
       constructor(view) {
-        this.decorations = buildDecorations(view, resolveLink, drawPicture, drawFile);
+        this.decorations = buildDecorations(view, resolveLink, drawPicture, drawFile, looks);
       }
 
       update(update) {
@@ -365,7 +370,7 @@ const livePreview = (resolveLink, drawPicture, drawFile) =>
           update.transactions.some((tr) => tr.effects.some((e) => e.is(refreshLinks))) ||
           syntaxTree(update.startState) !== syntaxTree(update.state)
         ) {
-          this.decorations = buildDecorations(update.view, resolveLink, drawPicture, drawFile);
+          this.decorations = buildDecorations(update.view, resolveLink, drawPicture, drawFile, looks);
         }
       }
     },
@@ -460,7 +465,6 @@ const highlight = HighlightStyle.define([
   { tag: tags.link, color: "var(--primary-color)" },
   { tag: tags.url, color: "var(--secondary-text-color)" },
   { tag: tags.processingInstruction, color: "var(--secondary-text-color)" },
-  { tag: tags.quote, color: "var(--secondary-text-color)" },
 ]);
 
 /** Home Assistant's own theme variables, so the editor looks like the rest of it. */
@@ -492,6 +496,38 @@ const theme = EditorView.theme({
     paddingLeft: "12px !important",
     color: "var(--secondary-text-color)",
   },
+  ".cm-np-callout": {
+    borderLeftColor: "var(--np-callout)",
+    backgroundColor: "color-mix(in srgb, var(--np-callout) 10%, transparent)",
+    color: "inherit",
+  },
+  ".cm-np-callout-title": { fontWeight: "bold" },
+  ".cm-np-callout-icon": {
+    position: "relative",
+    display: "inline-block",
+    width: "20px",
+    height: "20px",
+    marginInlineEnd: "8px",
+    verticalAlign: "text-bottom",
+    color: "var(--np-callout)",
+  },
+  ".cm-np-callout-icon svg": { width: "100%", height: "100%", fill: "currentColor" },
+  ".cm-np-callout-icon select": {
+    position: "absolute",
+    inset: "-4px",
+    width: "calc(100% + 8px)",
+    height: "calc(100% + 8px)",
+    margin: "0",
+    padding: "0",
+    border: "0",
+    opacity: "0",
+    fontSize: "16px",
+    cursor: "pointer",
+  },
+  ".cm-np-callout-icon:focus-within": { outline: "2px solid var(--primary-color)", borderRadius: "4px" },
+  // Its own margin box, so that the editor can measure how high it is.
+  ".cm-np-diagram": { padding: "8px 0", cursor: "pointer" },
+  ".cm-np-diagram.cm-np-below": { borderBottom: "1px solid var(--divider-color)" },
   ".cm-np-codeblock": {
     fontFamily: "var(--ha-font-family-code, monospace)",
     fontSize: "0.9em",
@@ -692,7 +728,8 @@ const wikilinkCompletion = (listNotes) => async (context) => {
  * switches, not when `setMode` is called. `uploadImage(file)` stores a picture and
  * resolves to its name, `imageUrl(name)` to its address. `attachFile(file, options)`
  * stores any other file, and `drawFile(link, name, label)` makes a link into the box
- * that shows it. `onError(message)` tells the user what went wrong with one.
+ * that shows it. `drawDiagram(element, source)` draws a Mermaid diagram, and `looks`
+ * says what kinds of callout there are. `onError(message)` tells the user what went wrong with one.
  */
 export function createEditor({
   parent,
@@ -708,6 +745,8 @@ export function createEditor({
   imageUrl,
   attachFile,
   drawFile,
+  drawDiagram,
+  looks,
   onError,
 }) {
   const known = (value) => (value === "markdown" ? "markdown" : "formatted");
@@ -720,7 +759,7 @@ export function createEditor({
 
   const arrange = createArrange({ getView: () => view, getCell: () => cell });
   const preview = [
-    livePreview(resolveLink, (name, width, selected) => new PictureWidget(name, width, selected, imageUrl, arrange), drawFile),
+    livePreview(resolveLink, (name, width, selected) => new PictureWidget(name, width, selected, imageUrl, arrange), drawFile, looks),
     solidPictures,
     arrange.extension,
     arrangeTheme,
@@ -754,6 +793,7 @@ export function createEditor({
   const modes = {
     formatted: [
       preview,
+      drawDiagram ? diagrams(drawDiagram) : [],
       tables({
         renderInline: (text) => renderInline(text, resolveLink),
         hydrate: (element, onResize) => {

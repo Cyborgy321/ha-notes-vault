@@ -47,6 +47,19 @@ const loadEditor = () => {
   return editorModule;
 };
 
+let mermaidModule;
+/** Mermaid, which is large: only once there's a diagram to draw. */
+const loadMermaid = () => {
+  mermaidModule ??= import(new URL(`./mermaid.js${new URL(import.meta.url).search}`, import.meta.url).href).then(
+    (mod) => mod.default,
+    (err) => {
+      mermaidModule = undefined;
+      throw err;
+    },
+  );
+  return mermaidModule;
+};
+
 let notesCache;
 /** Every note in the vault, for link completion and for links typed since the last save. */
 const listNotes = (hass) => {
@@ -256,11 +269,13 @@ const checkUploads = () => {
  * Find the block code and the task markers in Markdown source. Not a full parser:
  * whoever relies on `tasks` must check it against what was actually rendered.
  * Returns `code` as [from, to) ranges and `tasks` as the position of the character
- * between each task's brackets.
+ * between each task's brackets. `diagrams` is where each Mermaid block says it's one,
+ * with what's before the fence on that line.
  */
 const scanMarkdown = (text) => {
   const code = [];
   const tasks = [];
+  const diagrams = [];
   let fence = null;
   let lists = [];
   let depth = 0;
@@ -319,12 +334,15 @@ const scanMarkdown = (text) => {
     if (open) {
       fence = { mark: open[1], quotes, indent: lists[lists.length - 1] || 0 };
       code.push([start, end]);
+      if (/^\s*mermaid(?!\S)/i.test(rest.slice(open[0].length))) {
+        diagrams.push({ from: end - rest.length + open[0].length, to: end, prefix: line.slice(0, line.length - rest.length) });
+      }
     } else if (rest.startsWith("<!--")) {
       comment = !rest.includes("-->");
     }
     para = !!rest.trim() && !open && !/^(<!--|#{1,6}([ \t\r]|$)|([-*_=])([ \t]*\3)*[ \t\r]*$)/.test(rest);
   }
-  return { code, tasks };
+  return { code, tasks, diagrams };
 };
 
 /** Every stretch of code, blocks and `spans`, where nothing is to be rewritten. */
@@ -399,6 +417,193 @@ const renderWikilinks = (text, links, { inPanel, canBrowse, notePaths, missing, 
     }
     return href ? `[${shown}](${mdHref(href)})` : `**${shown}**`;
   });
+};
+
+/* -- Callouts ---------------------------------------------------------------------- */
+
+/** What marks a callout for `decorateMarkdown`, as Home Assistant keeps no classes. */
+const CALLOUT_LINK = "#notes-vault-callout=";
+
+/** [type, name, colour, icon, its other names], as Obsidian has them. */
+const CALLOUTS = [
+  ["note", "Note", "var(--info-color, #039be5)", "M14.06,9L15,9.94L5.92,19H5V18.08L14.06,9M17.66,3C17.41,3 17.15,3.1 16.96,3.29L15.13,5.12L18.88,8.87L20.71,7.04C21.1,6.65 21.1,6 20.71,5.63L18.37,3.29C18.17,3.09 17.92,3 17.66,3M14.06,6.19L3,17.25V21H6.75L17.81,9.94L14.06,6.19Z", []],
+  ["info", "Info", "var(--info-color, #039be5)", "M11,9H13V7H11M12,20C7.59,20 4,16.41 4,12C4,7.59 7.59,4 12,4C16.41,4 20,7.59 20,12C20,16.41 16.41,20 12,20M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,10 0 0,0 22,12A10,10 0 0,0 12,2M11,17H13V11H11V17Z", []],
+  ["tip", "Tip", "#00a5a5", "M12,2A7,7 0 0,1 19,9C19,11.38 17.81,13.47 16,14.74V17A1,1 0 0,1 15,18H9A1,1 0 0,1 8,17V14.74C6.19,13.47 5,11.38 5,9A7,7 0 0,1 12,2M9,21V20H15V21A1,1 0 0,1 14,22H10A1,1 0 0,1 9,21M12,4A5,5 0 0,0 7,9C7,11.05 8.23,12.81 10,13.58V16H14V13.58C15.77,12.81 17,11.05 17,9A5,5 0 0,0 12,4Z", ["hint", "important"]],
+  ["success", "Success", "var(--success-color, #43a047)", "M21,7L9,19L3.5,13.5L4.91,12.09L9,16.17L19.59,5.59L21,7Z", ["check", "done"]],
+  ["question", "Question", "#d9a400", "M11,18H13V16H11V18M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,10 0 0,0 22,12A10,10 0 0,0 12,2M12,20C7.59,20 4,16.41 4,12C4,7.59 7.59,4 12,4C16.41,4 20,7.59 20,12C20,16.41 16.41,20 12,20M12,6A4,4 0 0,0 8,10H10A2,2 0 0,1 12,8A2,2 0 0,1 14,10C14,12 11,11.75 11,15H13C13,12.75 16,12.5 16,10A4,4 0 0,0 12,6Z", ["help", "faq"]],
+  ["warning", "Warning", "var(--warning-color, #ffa600)", "M12,2L1,21H23M12,6L19.53,19H4.47M11,10V14H13V10M11,16V18H13V16", ["caution", "attention"]],
+  ["danger", "Danger", "var(--error-color, #db4437)", "M7,2H17L13.5,9H17L10,22V14H7V2M9,4V12H12V14.66L14,11H10.24L13.76,4H9Z", ["error"]],
+  ["failure", "Failure", "var(--error-color, #db4437)", "M19,6.41L17.59,5L12,10.59L6.41,5L5,6.41L10.59,12L5,17.59L6.41,19L12,13.41L17.59,19L19,17.59L13.41,12L19,6.41Z", ["fail", "missing"]],
+  ["bug", "Bug", "var(--error-color, #db4437)", "M20,8H17.19C16.74,7.2 16.12,6.5 15.37,6L17,4.41L15.59,3L13.42,5.17C12.96,5.06 12.5,5 12,5C11.5,5 11.05,5.06 10.59,5.17L8.41,3L7,4.41L8.62,6C7.87,6.5 7.26,7.21 6.81,8H4V10H6.09C6.03,10.33 6,10.66 6,11V12H4V14H6V15C6,15.34 6.03,15.67 6.09,16H4V18H6.81C8.47,20.87 12.14,21.84 15,20.18C15.91,19.66 16.67,18.9 17.19,18H20V16H17.91C17.97,15.67 18,15.34 18,15V14H20V12H18V11C18,10.66 17.97,10.33 17.91,10H20V8M16,15A4,4 0 0,1 12,19A4,4 0 0,1 8,15V11A4,4 0 0,1 12,7A4,4 0 0,1 16,11V15M14,10V12H10V10H14M10,14H14V16H10V14Z", []],
+  ["todo", "To do", "var(--info-color, #039be5)", "M12 2C6.5 2 2 6.5 2 12S6.5 22 12 22 22 17.5 22 12 17.5 2 12 2M12 20C7.59 20 4 16.41 4 12S7.59 4 12 4 20 7.59 20 12 16.41 20 12 20M16.59 7.58L10 14.17L7.41 11.59L6 13L10 17L18 9L16.59 7.58Z", []],
+  ["example", "Example", "#8e6bd8", "M7,5H21V7H7V5M7,13V11H21V13H7M4,4.5A1.5,1.5 0 0,1 5.5,6A1.5,1.5 0 0,1 4,7.5A1.5,1.5 0 0,1 2.5,6A1.5,1.5 0 0,1 4,4.5M4,10.5A1.5,1.5 0 0,1 5.5,12A1.5,1.5 0 0,1 4,13.5A1.5,1.5 0 0,1 2.5,12A1.5,1.5 0 0,1 4,10.5M7,19V17H21V19H7M4,16.5A1.5,1.5 0 0,1 5.5,18A1.5,1.5 0 0,1 4,19.5A1.5,1.5 0 0,1 2.5,18A1.5,1.5 0 0,1 4,16.5Z", []],
+  ["abstract", "Summary", "#00a5a5", "M19,3H14.82C14.25,1.44 12.53,0.64 11,1.2C10.14,1.5 9.5,2.16 9.18,3H5A2,2 0 0,0 3,5V19A2,2 0 0,0 5,21H19A2,2 0 0,0 21,19V5A2,2 0 0,0 19,3M12,3A1,1 0 0,1 13,4A1,1 0 0,1 12,5A1,1 0 0,1 11,4A1,1 0 0,1 12,3M7,7H17V5H19V19H5V5H7V7M17,11H7V9H17V11M15,15H7V13H15V15Z", ["summary", "tldr"]],
+  ["quote", "Quote", "var(--secondary-text-color, #727272)", "M14,17H17L19,13V7H13V13H16M6,17H9L11,13V7H5V13H8L6,17Z", ["cite"]],
+];
+
+const CALLOUT_LOOKS = {
+  types: CALLOUTS.map(([type, name]) => [type, name]),
+  /** An unknown type looks like a note, under its own name. */
+  of(written) {
+    const wanted = written.split("|")[0].trim().toLowerCase();
+    const found = CALLOUTS.find(([type, , , , others]) => type === wanted || others.includes(wanted));
+    const [type, name, colour, icon] = found || CALLOUTS[0];
+    return { type, colour, icon, name: wanted === type ? name : wanted.charAt(0).toUpperCase() + wanted.slice(1) };
+  },
+};
+
+/** What a diagram's code starts with, for `decorateMarkdown`. A comment to Mermaid. */
+const DIAGRAM_MARK = "%% notes-vault-diagram";
+
+/** The start of a line in quotes and list items, as the next line in them has it. */
+const continued = (prefix) => prefix.replace(/[^\s>]/g, " ");
+
+/**
+ * Mark callouts and diagrams, in ways that come through Home Assistant's renderer.
+ * It has its own versions of both, but knows fewer kinds of callout, drops their
+ * titles, and draws no diagrams before 2027.1.
+ */
+const markBlocks = (text) => {
+  const { code, diagrams } = scanMarkdown(text);
+  const marks = diagrams.map(({ from, to, prefix }) => ({ from, to, insert: `\n${continued(prefix)}${DIAGRAM_MARK}` }));
+  for (const m of text.matchAll(/^((?:[ \t]*(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)*>)+[ \t]*)\[!([^\]\n]+)\]([+-]?)[ \t]*(.*)$/gm)) {
+    if (code.some(([from, to]) => m.index >= from && m.index < to)) continue;
+    const [whole, prefix, type, fold, title] = m;
+    // Only at the start of its quote. Further down it's text.
+    const above = /([^\n]*)\n$/.exec(text.slice(0, m.index))?.[1] ?? "";
+    const quotes = (line) => /^[\s>]*/.exec(line)[0].split(">").length - 1;
+    if (above.replace(/^[\s>]*/, "") && quotes(above) >= prefix.split(">").length - 1) continue;
+    const link = `[](${mdHref(`${CALLOUT_LINK}${encodeURIComponent(type)}/${fold}`)})`;
+    // The title is a paragraph of its own, whatever comes next. Text right below
+    // without a > still belongs to the quote, and now has to say so.
+    const end = m.index + whole.length;
+    const lazy = /^\n[ \t]*(?![-+*>#`~|]|\d+[.)])\S/.test(text.slice(end, end + 200));
+    const next = `\n${continued(prefix)}`;
+    marks.push({ from: m.index, to: end + (lazy ? 1 : 0), insert: `${prefix}${link}${title}${next}${lazy ? next : ""}` });
+  }
+  marks.sort((a, b) => b.from - a.from);
+  for (const { from, to, insert } of marks) text = text.slice(0, from) + insert + text.slice(to);
+  return text;
+};
+
+/** Turn a marked quote into the callout. One that isn't at its quote's start is text. */
+const drawCallout = (link) => {
+  const [type, fold] = link.getAttribute("href").slice(CALLOUT_LINK.length).split("/");
+  let written = type;
+  try {
+    written = decodeURIComponent(type);
+  } catch (err) {
+    // Not one of ours, but written in the note like that.
+  }
+  const title = link.parentElement;
+  const quote = title.parentElement;
+  if (quote?.localName !== "blockquote" || quote.firstElementChild !== title || title.firstChild !== link) {
+    link.replaceWith(`[!${written}]${fold || ""} `);
+    return;
+  }
+  const look = CALLOUT_LOOKS.of(written);
+  const box = document.createElement(fold ? "details" : "div");
+  box.className = "nv-callout";
+  box.style.setProperty("--nv-callout", look.colour);
+  if (fold === "+") box.open = true;
+  const head = document.createElement(fold ? "summary" : "div");
+  head.className = "nv-callout-title";
+  head.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="${look.icon}"></path></svg><span></span>`;
+  link.remove();
+  if (title.textContent.trim() || title.querySelector("img")) head.lastChild.append(...title.childNodes);
+  else head.lastChild.textContent = look.name;
+  title.remove();
+  box.append(head);
+  if (quote.childElementCount) {
+    const body = document.createElement("div");
+    body.className = "nv-callout-body";
+    body.append(...quote.childNodes);
+    box.append(body);
+  }
+  quote.replaceWith(box);
+};
+
+/* -- Diagrams ---------------------------------------------------------------------- */
+
+/** Drawn diagrams, so one that's rendered again, as after a save, doesn't flicker. */
+const drawings = new Map();
+const MAX_DRAWINGS = 50;
+/** What the parts of a drawing are named after, until it's shown. */
+const DRAWING_ID = "nv-diagram-id";
+let drawingCount = 0;
+
+const renderDiagram = async (source, fontFamily) => {
+  const mermaid = await loadMermaid();
+  mermaid.initialize({
+    startOnLoad: false,
+    // No scripts, no HTML in labels, and nothing a note says can loosen that.
+    securityLevel: "strict",
+    suppressErrorRendering: true,
+    theme: "base",
+    themeVariables: { fontFamily },
+  });
+  return mermaid.render(DRAWING_ID, source);
+};
+
+const showDrawing = (el, { svg, width }) => {
+  // Names of its own each time: two that share them lose their arrows together.
+  drawingCount += 1;
+  el.innerHTML = svg.replaceAll(DRAWING_ID, `nv-diagram-${drawingCount}`);
+  // Shrunk to fit, but not until it can't be read: then it scrolls.
+  if (width) el.firstElementChild.style.minWidth = `${Math.round(width * 0.6)}px`;
+  for (const link of el.querySelectorAll("a")) {
+    const href = link.getAttribute("href") || link.getAttribute("xlink:href") || "";
+    let url;
+    try {
+      url = new URL(href, location.href);
+    } catch (err) {
+      continue;
+    }
+    if (url.origin !== location.origin) {
+      link.setAttribute("target", "_blank");
+      link.setAttribute("rel", "noopener noreferrer");
+      continue;
+    }
+    // The app follows links to its own pages, but only knows HTML ones.
+    link.addEventListener("click", (ev) => {
+      if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      navigate(url.pathname + url.search + url.hash);
+    });
+  }
+};
+
+/**
+ * Draw a Mermaid diagram into an element. A mistake in it is explained there, below
+ * what was drawn before, or with `code`, the element that shows its source.
+ */
+const drawDiagram = async (el, source, code) => {
+  el.classList.add("nv-diagram");
+  el._source = source;
+  const font = getComputedStyle(document.body).fontFamily || "sans-serif";
+  const key = `${font}\n${source}`;
+  const drawn = drawings.get(key);
+  if (drawn) {
+    showDrawing(el, drawn);
+    return;
+  }
+  if (!el.childElementCount) el.textContent = "Drawing the diagram…";
+  try {
+    if (!source.trim()) throw new Error("There's nothing in it yet.");
+    const result = await renderDiagram(source, font);
+    drawings.set(key, result);
+    if (drawings.size > MAX_DRAWINGS) drawings.delete(drawings.keys().next().value);
+    // Unless it has changed since.
+    if (el._source === source) showDrawing(el, result);
+  } catch (err) {
+    if (el._source !== source) return;
+    const error = document.createElement("div");
+    error.className = "nv-diagram-error";
+    error.textContent = `This diagram can't be drawn.\n${err.message || err}`;
+    const old = el.querySelector(":scope > svg");
+    el.replaceChildren(...[old, error, code].filter(Boolean));
+  }
 };
 
 /* -- Unsaved text ------------------------------------------------------------------ */
@@ -509,9 +714,51 @@ const FILE_STYLE = `
   }
 `;
 
+/** Diagrams in the theme's colours, which they follow without being drawn again. */
+const DIAGRAM_STYLE = `
+  .nv-diagram {
+    overflow-x: auto; max-width: 100%; color: var(--secondary-text-color);
+    --nv-back: var(--card-background-color, #fff);
+    --mermaid-background: var(--nv-back);
+    --mermaid-edgeLabelBackground: var(--nv-back);
+    --mermaid-primaryColor: color-mix(in srgb, var(--primary-color) 15%, var(--nv-back));
+    --mermaid-mainBkg: color-mix(in srgb, var(--primary-color) 15%, var(--nv-back));
+    --mermaid-primaryBorderColor: var(--primary-color);
+    --mermaid-primaryTextColor: var(--primary-text-color);
+    --mermaid-textColor: var(--primary-text-color);
+    --mermaid-lineColor: var(--secondary-text-color);
+  }
+  .nv-diagram > svg { display: block; margin: 0 auto; height: auto; background: none; }
+  .nv-diagram a { cursor: pointer; }
+  .nv-diagram-error {
+    margin: 8px 0; padding: 8px 12px; border-inline-start: 4px solid var(--warning-color, #ffa600);
+    color: var(--primary-text-color); white-space: pre; overflow-x: auto;
+    font-family: var(--ha-font-family-code, monospace); font-size: var(--ha-font-size-s, 12px);
+  }
+`;
+
 /** Styles for what's added inside ha-markdown's shadow root. */
 const MD_STYLE = `
   ${FILE_STYLE}
+  ${DIAGRAM_STYLE}
+  .nv-diagram { margin: 16px 0; }
+  .nv-callout {
+    margin: 16px 0; padding: 10px 14px; border-inline-start: 4px solid var(--nv-callout); border-radius: 4px;
+    background: color-mix(in srgb, var(--nv-callout) 10%, transparent);
+  }
+  .nv-callout-title { display: flex; align-items: flex-start; gap: 8px; font-weight: bold; line-height: 24px; }
+  .nv-callout-title > span { min-width: 0; }
+  .nv-callout-title > svg { flex: none; width: 20px; height: 20px; margin-top: 2px; fill: var(--nv-callout); background: none; }
+  summary.nv-callout-title { cursor: pointer; }
+  summary.nv-callout-title::-webkit-details-marker { display: none; }
+  summary.nv-callout-title::after {
+    content: ""; flex: none; width: 7px; height: 7px; margin: 6px 4px 0 auto;
+    border: solid var(--secondary-text-color); border-width: 0 2px 2px 0; transform: rotate(45deg);
+  }
+  details[open] > summary.nv-callout-title::after { margin-top: 10px; transform: rotate(225deg); }
+  .nv-callout-body { margin-top: 6px; }
+  .nv-callout-body > :first-child { margin-top: 0; }
+  .nv-callout-body > :last-child { margin-bottom: 0; }
   .nv-code, td.nv-cell, th.nv-cell { position: relative; }
   /* Room for the button, so it never covers the text. */
   td.nv-cell, th.nv-cell { padding-inline-end: 32px; }
@@ -624,8 +871,17 @@ const decorateMarkdown = (root, { hass, source, missing, onTick, announce }) => 
     style.textContent = MD_STYLE;
     root.appendChild(style);
   }
+  for (const link of content.querySelectorAll(`a[href^="${CALLOUT_LINK}"]`)) drawCallout(link);
   for (const pre of content.querySelectorAll("pre")) {
-    if (pre.parentElement.classList.contains("nv-code")) continue;
+    if (pre.parentElement.classList.contains("nv-code") || pre.closest(".nv-diagram")) continue;
+    if (pre.textContent.startsWith(DIAGRAM_MARK)) {
+      const diagram = document.createElement("div");
+      const shown = pre.querySelector("code") || pre;
+      shown.textContent = shown.textContent.slice(DIAGRAM_MARK.length + 1).replace(/\n$/, "");
+      pre.replaceWith(diagram);
+      drawDiagram(diagram, shown.textContent, pre);
+      continue;
+    }
     const wrap = document.createElement("div");
     wrap.className = "nv-code";
     pre.replaceWith(wrap);
@@ -663,6 +919,7 @@ const decorateMarkdown = (root, { hass, source, missing, onTick, announce }) => 
 
 const STYLE = `
   ${FILE_STYLE}
+  ${DIAGRAM_STYLE}
   :host { display: block; }
   ha-expansion-panel { margin-top: 16px; }
   .body { display: flex; flex-direction: column; gap: 8px; }
@@ -1293,6 +1550,8 @@ class NotesVaultNote extends HTMLElement {
               link.setAttribute("href", fileHref(name, label));
               drawFile(this.hass, link);
             },
+            drawDiagram,
+            looks: CALLOUT_LOOKS,
             onError: toast,
           });
           if (this._focusOnMount) this._editor.focus();
@@ -1490,7 +1749,7 @@ class NotesVaultNote extends HTMLElement {
     const clamped = !anchor && path.some((el) => el.classList?.contains("clamped"));
     if (clamped) {
       // Not on a checkbox or button, nor at the end of dragging a selection.
-      const interactive = path.some((el) => ["INPUT", "BUTTON", "HA-BUTTON"].includes(el.tagName));
+      const interactive = path.some((el) => ["INPUT", "BUTTON", "HA-BUTTON", "SUMMARY"].includes(el.tagName));
       const dragged = this._press && Math.hypot(ev.clientX - this._press[0], ev.clientY - this._press[1]) > 5;
       const selection = this.shadowRoot.getSelection?.() ?? window.getSelection?.();
       if (!interactive && !dragged && (!selection || selection.isCollapsed)) this._showAll();
@@ -1797,7 +2056,7 @@ class NotesVaultNote extends HTMLElement {
     const missing = new Set();
     const pictures = new Set();
     const content = () =>
-      renderWikilinks(source(), s.links, { inPanel, canBrowse: s.canEdit, notePaths: s.canEdit ? this._notePaths : null, missing, pictures });
+      markBlocks(renderWikilinks(source(), s.links, { inPanel, canBrowse: s.canEdit, notePaths: s.canEdit ? this._notePaths : null, missing, pictures }));
     md.content = content();
     if (pictures.size) {
       Promise.allSettled([...pictures].map((name) => pictureUrl(this.hass, name))).then(() => {

@@ -20,12 +20,14 @@ const BUTTONS = [
   ["ordered", "Numbered list", "format-list-numbered", commands.toggleOrdered, null, true],
   ["task", "Task list", "format-list-checks", commands.toggleTask, null, true],
   ["quote", "Quote", "format-quote-close", commands.toggleQuote, null, true],
+  ["callout", "Callout", "message-alert-outline", commands.toggleCallout, null, true],
   ["codeblock", "Code block", "code-braces-box", commands.toggleCodeBlock],
   ["link", "Link", "link-variant", commands.insertLink, "K"],
   ["note", "Link a note", "file-link-outline", commands.insertNoteLink],
   ["picture", "Picture", "image-plus"],
   ["file", "Attach file", "paperclip"],
   ["table", "Table", "table-plus", commands.insertTable],
+  ["diagram", "Diagram", "sitemap-outline", commands.insertDiagram],
   ["divider", "Divider", "minus", commands.insertDivider],
 ];
 
@@ -40,7 +42,7 @@ const PICTURE_BUTTONS = [
 ];
 
 /** Blocks, which a table cell can't hold. */
-const NOT_IN_CELL = new Set(["heading", "bullet", "ordered", "task", "quote", "codeblock", "table", "divider"]);
+const NOT_IN_CELL = new Set(["heading", "bullet", "ordered", "task", "quote", "callout", "codeblock", "table", "diagram", "divider"]);
 
 const MODES = [
   ["formatted", "Formatted"],

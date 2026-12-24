@@ -68,7 +68,7 @@ jobs:
         working-directory: frontend-src
       - run: npm run build
         working-directory: frontend-src
-      - run: git diff --exit-code custom_components/notes_vault/frontend/editor.js
+      - run: git diff --exit-code custom_components/notes_vault/frontend
 
   hassfest:
     name: hassfest
