@@ -196,6 +196,22 @@ class Vault:
         """Create the root folder if it does not exist."""
         self.root.mkdir(parents=True, exist_ok=True)
 
+    def relocate(self, root: Path) -> None:
+        """Rename the root folder, hidden folders and all, and carry on from there.
+
+        One rename rather than a copy, so it either happens or changes nothing. A
+        missing old folder means it was already renamed by hand: just follow it.
+        """
+        if self.root.exists():
+            same = root.exists() and root.samefile(self.root)  # Only the case differs.
+            if root.exists() and not same:
+                if not root.is_dir() or any(root.iterdir()):
+                    raise ConflictError(str(root))
+                root.rmdir()
+            root.parent.mkdir(parents=True, exist_ok=True)
+            self.root.rename(root)
+        self.root = root
+
     # -- Paths ---------------------------------------------------------------------
 
     @staticmethod

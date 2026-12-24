@@ -73,6 +73,8 @@ Click the badge above (or add this repository to HACS as a custom **Integration*
 
 Setup asks for one thing: the folder that holds the vault, relative to the config directory (default `notes_vault`). It's created if missing and included in backups. The first sync writes the generated notes once Home Assistant has started.
 
+To rename that folder later, open **Settings → Devices & services → Notes Vault**, then **⋮ → Reconfigure**. The folder itself is renamed, so your notes, pictures and settings stay as they are.
+
 ## Reading and editing
 
 Every note opens in a reading view. For administrators, **Edit** at the top starts editing. In the panel the note saves as you type and **Done** returns you to reading; elsewhere you **Save** or **Cancel**.

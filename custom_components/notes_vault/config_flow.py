@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import logging
+from pathlib import Path
 from typing import Any
 
 import voluptuous as vol
 from homeassistant.config_entries import (
     ConfigEntry,
+    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlow,
@@ -50,7 +53,9 @@ from .const import (
     DEFAULT_OPTIONS,
     DOMAIN,
 )
-from .vault import InvalidPathError, Vault
+from .vault import ConflictError, InvalidPathError, Vault
+
+_LOGGER = logging.getLogger(__name__)
 
 #: Top-level folders of the config directory that Home Assistant owns. `www` is
 #: served without authentication at /local/, so a vault there would be public.
@@ -99,6 +104,74 @@ class NotesVaultConfigFlow(ConfigFlow, domain=DOMAIN):
             ),
             errors=errors,
         )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Rename the vault's folder, keeping the notes and the options."""
+        entry = self._get_reconfigure_entry()
+        current = entry.data.get(CONF_FOLDER, DEFAULT_FOLDER)
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            error = _folder_error(user_input[CONF_FOLDER])
+            if not error:
+                folder = Vault.normalize(user_input[CONF_FOLDER])
+                if folder == current:
+                    return self.async_abort(reason="reconfigure_successful")
+                if folder.startswith(f"{current}/"):
+                    error = "inside_vault"
+                else:
+                    error = await self._async_rename(entry, current, folder)
+            if not error:
+                return self.async_update_reload_and_abort(
+                    entry, data_updates={CONF_FOLDER: folder}
+                )
+            errors[CONF_FOLDER] = error
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                vol.Schema({vol.Required(CONF_FOLDER): TextSelector()}),
+                user_input or {CONF_FOLDER: current},
+            ),
+            description_placeholders={"folder": current},
+            errors=errors,
+        )
+
+    async def _async_rename(
+        self, entry: ConfigEntry, current: str, folder: str
+    ) -> str | None:
+        """Rename the folder on disk. Return why it could not be done, or None."""
+        # Unload first: a sync halfway through would recreate the old folder. It also
+        # drops the update listener, so changing the entry reloads it only once.
+        manager = None
+        if entry.state is ConfigEntryState.LOADED:
+            manager = entry.runtime_data
+            if not await self.hass.config_entries.async_unload(entry.entry_id):
+                return "cannot_rename"
+        config = self.hass.config
+        vault = manager.vault if manager else Vault(Path(config.path(current)))
+        target = Path(config.path(folder))
+        try:
+            if manager:
+                # Wait for a write already under way. Anything queued behind it uses
+                # the same vault, and so lands in the renamed folder.
+                async with manager.lock:
+                    await self.hass.async_add_executor_job(vault.relocate, target)
+            else:
+                await self.hass.async_add_executor_job(vault.relocate, target)
+        except ConflictError:
+            error = "folder_exists"
+        except OSError:
+            _LOGGER.exception(
+                "Could not rename the vault from %s to %s", current, folder
+            )
+            error = "cannot_rename"
+        else:
+            return None
+        if manager:
+            await self.hass.config_entries.async_setup(entry.entry_id)
+        return error
 
     @staticmethod
     @callback

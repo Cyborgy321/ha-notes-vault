@@ -10,14 +10,28 @@
         "data_description": {
           "folder": "Relative to the configuration directory, for example `notes_vault`. Point it at an existing Obsidian vault to keep using it."
         }
+      },
+      "reconfigure": {
+        "title": "Rename the vault folder",
+        "description": "The vault is in `{folder}`, inside the Home Assistant configuration directory. Saving renames that folder. Your notes, pictures and settings are kept.",
+        "data": {
+          "folder": "Vault folder"
+        },
+        "data_description": {
+          "folder": "Relative to the configuration directory."
+        }
       }
     },
     "error": {
       "invalid_folder": "Use a relative folder name without `..`, and not a hidden folder.",
-      "reserved_folder": "Home Assistant uses this folder for something else. Notes under www/ would be public, for example. Pick another one."
+      "reserved_folder": "Home Assistant uses this folder for something else. Notes under www/ would be public, for example. Pick another one.",
+      "inside_vault": "The new folder can't be inside the current one.",
+      "folder_exists": "There's already a folder with this name, and it isn't empty. Nothing was changed. Pick another name, or move that folder away first.",
+      "cannot_rename": "The folder could not be renamed, so nothing was changed. The Home Assistant log says why."
     },
     "abort": {
-      "single_instance_allowed": "Notes Vault is already set up. There's only one vault."
+      "single_instance_allowed": "Notes Vault is already set up. There's only one vault.",
+      "reconfigure_successful": "The vault folder is up to date."
     }
   },
   "options": {
