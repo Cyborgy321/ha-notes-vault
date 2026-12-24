@@ -200,7 +200,7 @@ async def test_webdav_honours_if_match(
 
     resp = await client.put(url, data=b"one", headers=auth)
     etag = resp.headers["ETag"]
-    resp = await client.put(url, data=b"two", headers={**auth, "If-Match": etag})
+    resp = await client.put(url, data=b"second", headers={**auth, "If-Match": etag})
     assert resp.status == 204
 
     # The first ETag is stale now.
@@ -208,11 +208,11 @@ async def test_webdav_honours_if_match(
     assert resp.status == 412
     resp = await client.put(url, data=b"new", headers={**auth, "If-None-Match": "*"})
     assert resp.status == 412
-    assert (vault_dir / "Note.md").read_bytes() == b"two"
+    assert (vault_dir / "Note.md").read_bytes() == b"second"
 
     resp = await client.delete(url, headers=auth)
     assert resp.status == 204
-    assert (vault_dir / ".trash/Note.md").read_bytes() == b"two"
+    assert (vault_dir / ".trash/Note.md").read_bytes() == b"second"
 
 
 async def test_panel_names_come_from_the_last_sync(

@@ -221,6 +221,9 @@ def _write_file(manager: NotesVault, path: str, content: str, append: bool) -> b
     the previous version in the trash, since an assistant can't take it back.
     """
     vault = manager.vault
+    full = vault.resolve(path)
+    if full.is_dir() or any(parent.is_file() for parent in full.parents):
+        raise ConflictError(path)
     if append and vault.exists(path):
         existing = vault.read_text(path)
         sep = "" if not existing or existing.endswith("\n") else "\n"
@@ -338,6 +341,8 @@ def async_setup_services(hass: HomeAssistant) -> None:
             )
         except InvalidPathError as err:
             raise _bad_path(call.data[ATTR_FOLDER]) from err
+        except NotFoundError as err:
+            raise _not_found(call.data[ATTR_FOLDER]) from err
         for result in results:
             result["link"] = "[[" + result["path"].removesuffix(MARKDOWN_SUFFIX) + "]]"
         return {"results": results}

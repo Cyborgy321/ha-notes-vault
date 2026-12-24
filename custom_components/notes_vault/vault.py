@@ -6,6 +6,7 @@ integration calls them through the executor.
 
 from __future__ import annotations
 
+import codecs
 import errno
 import hashlib
 import os
@@ -28,6 +29,14 @@ _FRONTMATTER = re.compile(
 )
 
 MARKDOWN_SUFFIX = ".md"
+
+#: A byte that isn't UTF-8 is read as Windows would have written it, so that saving a
+#: note from an old editor doesn't lose its accents.
+_DECODE_ERRORS = "notes_vault_cp1252"
+codecs.register_error(
+    _DECODE_ERRORS,
+    lambda err: (err.object[err.start : err.end].decode("cp1252", "replace"), err.end),
+)
 
 #: Where deleted notes and replaced versions go. The same folder Obsidian moves
 #: deleted notes to, and hidden, so nothing else in the vault sees it.
@@ -91,6 +100,12 @@ class Note:
     #: False when the file has a frontmatter block that is not valid YAML. Such a file
     #: is never rewritten by the generator, so a typo in Obsidian cannot cost the note.
     valid: bool = True
+    #: The block that isn't valid YAML, as it is in the file, to be put back on saving.
+    raw: str = ""
+
+    def with_body(self, body: str) -> str:
+        """Return the file's text with another body, whatever its frontmatter is."""
+        return render_note(self.frontmatter, body) if self.valid else self.raw + body
 
 
 @dataclass(slots=True)
@@ -101,6 +116,8 @@ class FileInfo:
     is_dir: bool
     size: int
     mtime: float
+    #: A link, which can lead out of the vault.
+    is_link: bool = False
 
 
 def safe_name(name: str) -> str:
@@ -196,6 +213,7 @@ def image_suffix(data: bytes) -> str | None:
 
 def parse_note(text: str) -> Note:
     """Split Markdown into frontmatter and body."""
+    text = text.removeprefix("\ufeff")
     match = _FRONTMATTER.match(text)
     if not match:
         return Note({}, text)
@@ -203,12 +221,14 @@ def parse_note(text: str) -> Note:
     body = text[match.end() :]
     try:
         data = yaml.safe_load(raw) if raw.strip() else {}
-    except yaml.YAMLError:
-        return Note({}, body, valid=False)
+    except (yaml.YAMLError, ValueError, TypeError, RecursionError):
+        # Not only YAMLError: a date like 2024-02-30 is a ValueError.
+        return Note({}, body, valid=False, raw=match.group(0))
     if data is None:
         data = {}
     if not isinstance(data, dict):
-        return Note({}, body, valid=False)
+        # Text between two dividers, which is part of the note.
+        return Note({}, text)
     return Note(data, body)
 
 
@@ -262,6 +282,17 @@ def wikilink(path: str, label: str | None = None) -> str:
     return f"[[{target}|{label}]]"
 
 
+def link_names(targets: list[str]) -> dict[str, str]:
+    """Map what a wikilink can say to the note it means, as paths without suffix.
+
+    A full path means that note. A bare name means the first note called that.
+    """
+    names: dict[str, str] = {}
+    for target in sorted(targets):
+        names.setdefault(PurePosixPath(target).name, target)
+    return names | {target: target for target in targets}
+
+
 class Vault:
     """A folder of Markdown files, addressed by POSIX paths relative to its root."""
 
@@ -313,6 +344,16 @@ class Vault:
             raise InvalidPathError(path)
         return full
 
+    def leaves(self, entry: FileInfo) -> bool:
+        """Return whether a listed entry is a link that leads out of the vault."""
+        if not entry.is_link:
+            return False
+        try:
+            self.resolve(entry.path)
+        except InvalidPathError:
+            return True
+        return False
+
     # -- Plain file operations -----------------------------------------------------
 
     def exists(self, path: str) -> bool:
@@ -358,6 +399,7 @@ class Vault:
                         is_dir,
                         0 if is_dir else st.st_size,
                         st.st_mtime,
+                        entry.is_symlink() or entry.is_junction(),
                     )
                 )
         entries.sort(key=lambda e: (not e.is_dir, e.path.lower()))
@@ -373,6 +415,8 @@ class Vault:
             for entry in self.list_dir(current):
                 name = PurePosixPath(entry.path).name
                 if not include_hidden and name.startswith("."):
+                    continue
+                if self.leaves(entry):
                     continue
                 if entry.is_dir:
                     stack.append(entry.path)
@@ -394,7 +438,7 @@ class Vault:
 
     def read_text(self, path: str) -> str:
         """Read a text file."""
-        return self.read_bytes(path).decode("utf-8", errors="replace")
+        return self.read_bytes(path).decode("utf-8", errors=_DECODE_ERRORS)
 
     def _writable(self, path: str, make_parents: bool) -> Path:
         """Return where a file goes, once it can go there."""
@@ -551,6 +595,12 @@ class Vault:
             raise InvalidPathError(dst)
         if not target.parent.is_dir():
             raise ConflictError(dst)
+        if (
+            source.resolve() in target.resolve().parents
+            or target.resolve() in source.resolve().parents
+        ):
+            # Into itself, or over the folder that it's in.
+            raise ConflictError(dst)
         created = not target.exists()
         if not created:
             if not overwrite:
@@ -558,7 +608,7 @@ class Vault:
             if source.resolve() == target.resolve():
                 return False
             if target.is_dir():
-                shutil.rmtree(target)
+                self.trash(dst)
             else:
                 target.unlink()
         if copy:
@@ -581,7 +631,7 @@ class Vault:
         full = self.resolve(path)
         with full.open("rb") as handle:
             head = handle.read(64 * 1024)
-        text = head.decode("utf-8", errors="replace")
+        text = head.decode("utf-8", errors="replace").removeprefix("\ufeff")
         if not text.startswith("---"):
             return {}
         if len(head) == 64 * 1024:
@@ -723,20 +773,27 @@ class Vault:
     def rewrite_links(self, renames: dict[str, str]) -> list[str]:
         """Point wikilinks at renamed notes. Keys and values are paths without suffix.
 
-        Both the full-path form and the bare file name form are rewritten, so a link
-        written as ``[[light.kitchen]]`` and one written as
-        ``[[Home Assistant/Entities/light.kitchen]]`` both follow the rename.
+        Called once the files have moved. Both the full-path form and the bare file
+        name form are rewritten, so a link written as ``[[light.kitchen]]`` and one
+        written as ``[[Home Assistant/Entities/light.kitchen]]`` both follow the
+        rename. A bare name that meant another note of that name is left alone.
         """
         if not renames:
             return []
+        now = [link_target(path) for path in self.iter_markdown()]
+        origin = {new: old for old, new in renames.items()}
+        meant_before = link_names([origin.get(path, path) for path in now])
+        means_now = link_names(now)
         targets: dict[str, str] = {}
         for old, new in renames.items():
+            name, new_name = PurePosixPath(old).name, PurePosixPath(new).name
+            if meant_before.get(name, old) == old:
+                targets[name] = new_name if means_now.get(new_name, new) == new else new
             targets[old] = new
-            targets[PurePosixPath(old).name] = PurePosixPath(new).name
         pattern = re.compile(
             r"\[\[("
             + "|".join(re.escape(t) for t in sorted(targets, key=len, reverse=True))
-            + r")(?=[\]|#^])"
+            + r")(?=\\?\||[\]#^])"
         )
 
         def rewrite(value: Any) -> Any:

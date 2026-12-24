@@ -194,6 +194,9 @@ class NotesVaultOptionsFlow(OptionsFlow):
                 base = Vault.normalize(user_input.get(CONF_BASE_FOLDER, ""))
             except InvalidPathError:
                 errors[CONF_BASE_FOLDER] = "invalid_folder"
+            if any(part.startswith(".") for part in base.split("/")):
+                # Hidden folders aren't listed, and .trash is emptied.
+                errors[CONF_BASE_FOLDER] = "invalid_folder"
             if not errors:
                 return self.async_create_entry(
                     data={**DEFAULT_OPTIONS, **user_input, CONF_BASE_FOLDER: base}

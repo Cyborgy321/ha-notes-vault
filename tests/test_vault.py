@@ -175,6 +175,12 @@ def test_listing_skips_files_that_vanish(tmp_path: Path) -> None:
         def is_dir(self):
             return self._entry.is_dir()
 
+        def is_symlink(self):
+            return self._entry.is_symlink()
+
+        def is_junction(self):
+            return self._entry.is_junction()
+
     @contextmanager
     def scandir(path):
         with real_scandir(path) as it:

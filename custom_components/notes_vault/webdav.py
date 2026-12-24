@@ -12,6 +12,7 @@ import errno
 import hashlib
 import logging
 import mimetypes
+import re
 import uuid
 from datetime import UTC, datetime
 from email.utils import format_datetime
@@ -81,6 +82,8 @@ def _href(vault_path: str | None, is_dir: bool) -> str:
 
 
 def _response_xml(href: str, name: str, info: FileInfo | None, is_dir: bool) -> str:
+    # XML can't hold control characters. The address has them encoded.
+    name = re.sub(r"[\x00-\x1f\x7f]", "�", name)
     props = [f"<d:displayname>{escape(name)}</d:displayname>"]
     if is_dir:
         props.append("<d:resourcetype><d:collection/></d:resourcetype>")

@@ -103,6 +103,7 @@ from .vault import (
     StaleError,
     Vault,
     VaultError,
+    link_names,
     link_target,
     parse_note,
     plain_text,
@@ -314,6 +315,16 @@ class Doc:
 
 def _user_keys(frontmatter: Mapping[str, Any]) -> set[str]:
     return set(frontmatter) - MANAGED_KEYS - set(ADDITIVE_KEYS)
+
+
+def _has_user_content(frontmatter: Mapping[str, Any]) -> bool:
+    """Return whether the user put anything of their own in a note's frontmatter."""
+    return bool(
+        _user_keys(frontmatter)
+        or any(not _is_generated_tag(t) for t in _as_list(frontmatter.get("tags")))
+        or set(map(str, _as_list(frontmatter.get("aliases"))))
+        - {str(frontmatter.get("name"))}
+    )
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -1078,7 +1089,9 @@ class NotesVault:
     def _scan(self) -> None:
         """Rebuild the index from the frontmatter of every note in the vault."""
         index: dict[DocKey, str] = {}
-        for path in self.vault.iter_markdown():
+        # Two files claiming one object: the one in the generated folder is it, and of
+        # two there the shortest name, as a copy's is "name 1" or "name (conflict)".
+        for path in sorted(self.vault.iter_markdown(), key=lambda p: (len(p), p)):
             try:
                 fm = self.vault.read_frontmatter(path)
             except (OSError, VaultError):
@@ -1086,8 +1099,10 @@ class NotesVault:
             kind, ha_id = fm.get("ha_type"), fm.get("ha_id")
             if kind in _KINDS and isinstance(ha_id, str):
                 key = (kind, ha_id)
-                # Two files claiming one object: keep the one in the generated folder.
-                if key in index and index[key].startswith(self._folder(kind) + "/"):
+                generated = f"{self._folder(kind)}/"
+                if key in index and (
+                    index[key].startswith(generated) or not path.startswith(generated)
+                ):
                     continue
                 index[key] = path
         self.index = index
@@ -1289,7 +1304,7 @@ class NotesVault:
                 not self._is_untouched(
                     key, note.body, self._render_plan(key, plans.get(key))
                 )
-                or _user_keys(note.frontmatter)
+                or _has_user_content(note.frontmatter)
                 or not note.valid
             ):
                 keep[key] = doc
@@ -1329,8 +1344,14 @@ class NotesVault:
                 _LOGGER.exception("Could not update %s", path)
 
         # Objects that no longer exist in Home Assistant.
+        in_use = set(paths.values())
         for key in [k for k in self.index if k not in docs]:
             path = self.index[key]
+            if path in in_use:
+                # Replaced by another object of that name, which has the note now.
+                self.index.pop(key)
+                self._written.pop(key, None)
+                continue
             try:
                 note = self.vault.read_note(path)
             except NotFoundError:
@@ -1338,7 +1359,7 @@ class NotesVault:
                 continue
             if (
                 self._is_untouched(key, note.body)
-                and not _user_keys(note.frontmatter)
+                and not _has_user_content(note.frontmatter)
                 and note.valid
             ):
                 self.vault.delete(path)
@@ -1499,19 +1520,19 @@ class NotesVault:
         alone. Each resolved link has the note's `path`, and for generated notes the
         `type` and `id` of the entity, device or area. Unresolved links are left out.
         """
-        targets = {m.group(1).strip() for m in _WIKILINK.finditer(text)}
+        # In a table the | after a target is written \\|.
+        targets = {
+            m.group(1).removesuffix("\\").strip() for m in _WIKILINK.finditer(text)
+        }
         if not targets:
             return {}
         paths = await self.hass.async_add_executor_job(self._markdown_paths)
-        by_target: dict[str, str] = {}
-        for path in paths:
-            full = link_target(path)
-            by_target.setdefault(full, path)
-            by_target.setdefault(PurePosixPath(full).name, path)
+        names = link_names([link_target(path) for path in paths])
         links: dict[str, dict[str, str]] = {}
         for target in targets:
-            if (path := by_target.get(target)) is None:
+            if (full := names.get(target)) is None:
                 continue
+            path = full + MARKDOWN_SUFFIX
             links[target] = {"path": path, **(self.ha_target(path) or {})}
         return links
 
@@ -1524,8 +1545,11 @@ class NotesVault:
         """
         full = link_target(path)
         stem = PurePosixPath(full).name
+        names = link_names([link_target(p) for p in self.vault.iter_markdown()])
+        # The bare name may mean another note.
+        written = {full, stem} if names.get(stem, full) == full else {full}
         pattern = re.compile(
-            r"\[\[(?:" + re.escape(full) + "|" + re.escape(stem) + r")(?=[\]|#^])"
+            r"\[\[(?:" + "|".join(map(re.escape, written)) + r")(?=\\?\||[\]#^])"
         )
         found: list[dict[str, str]] = []
         for other in self.vault.iter_markdown():
@@ -1633,9 +1657,7 @@ class NotesVault:
                 and not (key and self._is_untouched(key, note.body))
             ):
                 self.vault.keep_version(path)
-            self.vault.write_text(
-                path, render_note(note.frontmatter, text + "\n" if text else "")
-            )
+            self.vault.write_text(path, note.with_body(text + "\n" if text else ""))
 
         async with self.lock:
             await self.hass.async_add_executor_job(_write)
@@ -1724,7 +1746,11 @@ class NotesVault:
         stack = [""]
         while stack:
             for entry in self.vault.list_dir(stack.pop()):
-                if entry.is_dir and not PurePosixPath(entry.path).name.startswith("."):
+                if (
+                    entry.is_dir
+                    and not PurePosixPath(entry.path).name.startswith(".")
+                    and not self.vault.leaves(entry)
+                ):
                     found.append(entry.path)
                     stack.append(entry.path)
         return sorted(found)
@@ -1878,14 +1904,21 @@ class NotesVault:
             paths = self._plan_paths(wanted)
             self._resolve_links(wanted, paths)
             path = paths[key]
-            note = Note(merge_frontmatter({}, docs[key], None), "")
+            # A note kept from before can be there already.
+            note = self._read_existing(path)[0] or Note({}, "")
+            if note.body.strip() and not append:
+                self.vault.keep_version(path)
+            if note.valid:
+                current = note.frontmatter
+                note.frontmatter = merge_frontmatter(
+                    current, docs[key], current.get("name")
+                )
             self.index[key] = path
             self._names[path] = docs[key].name
         body = content.strip("\n")
         if append and note.body.strip():
             body = note.body.rstrip("\n") + "\n\n" + body
-        text = render_note(note.frontmatter, body + "\n" if body else "")
-        self.vault.write_text(path, text)
+        self.vault.write_text(path, note.with_body(body + "\n" if body else ""))
         self._written.pop(key, None)
         return path
 
