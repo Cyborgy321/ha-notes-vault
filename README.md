@@ -34,6 +34,7 @@ Notes Vault gives Home Assistant a notes vault, with a generated note for every 
 - [Reading and editing](#reading-and-editing)
 - [For your AI assistant](#for-your-ai-assistant)
 - [The vault](#the-vault)
+- [The log of changes](#the-log-of-changes)
 - [Templates](#templates)
 - [Obsidian](#obsidian)
 - [Options](#options)
@@ -65,6 +66,7 @@ Notes Vault gives Home Assistant a notes vault, with a generated note for every 
 - **Templates**, so a light's note asks for the bulb and the breaker and a battery device's for a replacement log.
 - **Actions for AI and automations**, plus a skill that teaches assistants to use them.
 - **WebDAV sync** with Obsidian and any other WebDAV client.
+- **[A log of every change](#the-log-of-changes)**, in a local Git repository.
 - **A dashboard card**, `custom:notes-vault-card`, for the note of one entity, device or area.
 
 ## Install
@@ -183,6 +185,28 @@ Bulb is an E27, 2700K. Replaced 2026-01-10.
 - **Everything outside `Home Assistant/` is yours** and never touched.
 - **Nothing is lost by accident.** Deleted notes and folders go to `.trash/`, the same folder Obsidian uses, and stay there for 30 days. So does the old version of anything an assistant replaces, and the version of a note from before you edited it. A save based on an outdated version (you had the note open while an assistant or Obsidian changed it) is refused instead of overwriting the newer change.
 
+## The log of changes
+
+Every change to a note is recorded in a Git repository on your Home Assistant, whoever made it: you, an assistant, Obsidian, or Home Assistant itself. It's never sent anywhere.
+
+- A change is in the log within about a minute, and one made to the files directly within ten. Autosaves during that minute become one entry.
+- It holds the text of the vault: notes, Bases, canvases and `.txt` files. Pictures, attached files, the trash and Obsidian's settings are left out.
+- It's in `.storage/notes_vault.git` in the config directory, next to the vault rather than in it, so sync clients can't see it. It's part of your backups.
+- **Deleted text stays in the log.** To erase it all, delete that folder; a new log starts with the next change.
+- It doesn't say which person made a change, only what changed and when.
+
+Read it from a terminal on Home Assistant, such as the Terminal & SSH app:
+
+```bash
+cd /config
+alias notes='git --git-dir=.storage/notes_vault.git --work-tree=notes_vault'
+notes log --stat                  # every change, newest first
+notes log -p -- "Router.md"       # what changed in one note
+notes show HEAD~3:"Router.md"     # a note as it was three entries ago
+```
+
+It needs Git, which Home Assistant's own installations include. Without it, a warning in the log says so and everything else works. Turn it off in the [options](#options).
+
 ## Templates
 
 Every generated note starts out holding the template that fits it, and counts as empty until you write in it. **Add note** in Home Assistant starts from the same template, with a dropdown to pick another or a blank note.
@@ -249,6 +273,7 @@ They're written once and then yours: change a view, delete one, and an update wo
 | Skip these domains | `geo_location` | Feeds create and drop these by the minute |
 | Skip these integrations, labels, devices, entities | none | Skipping a device skips its entities |
 | Serve the vault over WebDAV | on | |
+| Keep a log of changes | on | See [The log of changes](#the-log-of-changes) |
 
 Filters only stop *empty* notes from being generated. Anything you've written in keeps its file.
 

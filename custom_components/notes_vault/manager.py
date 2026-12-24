@@ -16,12 +16,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import yaml
-from homeassistant.const import EVENT_STATE_CHANGED
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP, EVENT_STATE_CHANGED
+from homeassistant.core import Event, HassJob, HomeAssistant, callback
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import (
     area_registry as ar,
@@ -43,9 +43,9 @@ from homeassistant.helpers.entity_platform import (
     DATA_ENTITY_PLATFORM,
     async_get_platforms,
 )
-from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.event import async_call_later, async_track_time_interval
 from homeassistant.helpers.network import NoURLAvailableError, get_url
-from homeassistant.helpers.storage import Store
+from homeassistant.helpers.storage import STORAGE_DIR, Store
 from homeassistant.loader import Integration, async_get_integrations
 from homeassistant.util import dt as dt_util
 
@@ -67,6 +67,7 @@ from .const import (
     CONF_GENERATE_ENTITIES,
     CONF_GENERATE_INTEGRATIONS,
     CONF_GENERATE_VIEWS,
+    CONF_HISTORY,
     CONF_INCLUDE_CONFIG,
     CONF_INCLUDE_DIAGNOSTIC,
     CONF_INCLUDE_DISABLED,
@@ -76,6 +77,9 @@ from .const import (
     DOMAIN,
     DOMAIN_FOLDERS,
     EVENT_NOTE_UPDATED,
+    HISTORY_DELAY,
+    HISTORY_FOLDER,
+    HISTORY_INTERVAL,
     IMAGE_CHECK_INTERVAL,
     IMAGE_DAYS,
     KIND_AREA,
@@ -87,6 +91,7 @@ from .const import (
     SYNC_DEBOUNCE,
     TRASH_DAYS,
 )
+from .history import GitMissingError, History, HistoryError
 from .templates import (
     DEFAULT_TEMPLATES,
     Template,
@@ -451,6 +456,13 @@ class NotesVault:
         #: When each picture or file was first seen without a note using it. Kept across
         #: restarts, or a Home Assistant restarted often would never clean up.
         self._images_store: Store[dict[str, float]] = Store(hass, 1, f"{DOMAIN}.images")
+        #: The Git log of the notes, unless it's turned off.
+        self._history: History | None = None
+        if self.options[CONF_HISTORY]:
+            self._history = History(Path(hass.config.path(STORAGE_DIR, HISTORY_FOLDER)))
+        self._history_lock = asyncio.Lock()
+        self._history_timer: Callable[[], None] | None = None
+        self._history_failed = False
         self.lock = asyncio.Lock()
         self._unsubs: list[Callable[[], None]] = []
         self._debouncer: Debouncer | None = None
@@ -532,6 +544,19 @@ class NotesVault:
                 cancel_on_shutdown=True,
             )
         )
+        if self._history:
+            self._unsubs.append(
+                async_track_time_interval(
+                    self.hass,
+                    self.async_record,
+                    timedelta(seconds=HISTORY_INTERVAL),
+                    cancel_on_shutdown=True,
+                )
+            )
+            self._unsubs.append(
+                self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, self.async_record)
+            )
+            await self.async_record()
 
     async def async_stop(self) -> None:
         """Stop following changes."""
@@ -541,6 +566,42 @@ class NotesVault:
         for debouncer in (self._debouncer, self._index_debouncer):
             if debouncer:
                 debouncer.async_cancel()
+        if self._history_timer:
+            await self.async_record()
+
+    # -- The log of changes --------------------------------------------------------
+
+    async def async_record(self, _now: datetime | Event | None = None) -> None:
+        """Log what changed in the notes since the last time."""
+        if self._history_timer:
+            self._history_timer()
+            self._history_timer = None
+        async with self._history_lock:
+            if self._history is None:
+                return
+            try:
+                await self.hass.async_add_executor_job(
+                    self._history.record, self.vault.root, dt_util.now().isoformat()
+                )
+            except GitMissingError:
+                _LOGGER.warning("Changes to notes are not logged: Git isn't installed")
+                self._history = None
+            except HistoryError as err:
+                # The next time takes in what this one missed.
+                level = logging.DEBUG if self._history_failed else logging.WARNING
+                _LOGGER.log(level, "Could not log the changes to the notes: %s", err)
+                self._history_failed = True
+            else:
+                self._history_failed = False
+
+    @callback
+    def _schedule_record(self) -> None:
+        if self._history and not self._history_timer:
+            self._history_timer = async_call_later(
+                self.hass,
+                HISTORY_DELAY,
+                HassJob(self.async_record, cancel_on_shutdown=True),
+            )
 
     @callback
     def _is_add_or_remove(self, data: Mapping[str, Any]) -> bool:
@@ -1397,6 +1458,7 @@ class NotesVault:
         self.last_sync = stats
         if any(stats[k] for k in ("created", "updated", "renamed", "deleted")):
             _LOGGER.debug("Vault sync: %s", stats)
+            self._schedule_record()
         return stats
 
     async def async_rescan(self) -> dict[str, int]:
@@ -2303,6 +2365,7 @@ class NotesVault:
             else:
                 data["integration"] = ha_id
         self.hass.bus.async_fire(EVENT_NOTE_UPDATED, data)
+        self._schedule_record()
         self._schedule_index()
 
     @callback
@@ -2327,6 +2390,7 @@ class NotesVault:
         # A generated note deleted in Obsidian comes back empty on the next sync,
         # which rewrites the index too.
         self._schedule()
+        self._schedule_record()
 
     @callback
     def file_moved(self, src: str, dst: str) -> None:

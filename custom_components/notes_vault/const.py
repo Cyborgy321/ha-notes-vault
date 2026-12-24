@@ -30,6 +30,7 @@ CONF_EXCLUDE_LABELS: Final = "exclude_labels"
 CONF_EXCLUDE_ENTITIES: Final = "exclude_entities"
 CONF_EXCLUDE_DEVICES: Final = "exclude_devices"
 CONF_WEBDAV: Final = "webdav"
+CONF_HISTORY: Final = "history"
 
 DEFAULT_OPTIONS: Final = {
     CONF_BASE_FOLDER: DEFAULT_BASE_FOLDER,
@@ -51,6 +52,7 @@ DEFAULT_OPTIONS: Final = {
     CONF_EXCLUDE_ENTITIES: [],
     CONF_EXCLUDE_DEVICES: [],
     CONF_WEBDAV: True,
+    CONF_HISTORY: True,
 }
 
 #: WebDAV endpoint. The vault shows up as a single collection below it, because
@@ -90,6 +92,14 @@ DOMAIN_FOLDERS: Final = {
 #: Seconds to wait after a registry change before regenerating, so a burst of changes
 #: (an integration adding fifty entities) becomes one pass over the vault.
 SYNC_DEBOUNCE: Final = 5.0
+
+#: The Git log of the notes, in Home Assistant's `.storage` folder.
+HISTORY_FOLDER: Final = f"{DOMAIN}.git"
+#: Seconds from a change to its entry in the log, so that a note being typed is an
+#: entry a minute rather than one for every autosave.
+HISTORY_DELAY: Final = 60
+#: Seconds between looks for changes made to the files directly.
+HISTORY_INTERVAL: Final = 600
 
 #: Days a deleted note, or a replaced version of one, stays in the vault's trash.
 TRASH_DAYS: Final = 30

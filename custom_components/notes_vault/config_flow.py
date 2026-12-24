@@ -43,6 +43,7 @@ from .const import (
     CONF_GENERATE_ENTITIES,
     CONF_GENERATE_INTEGRATIONS,
     CONF_GENERATE_VIEWS,
+    CONF_HISTORY,
     CONF_INCLUDE_CONFIG,
     CONF_INCLUDE_DIAGNOSTIC,
     CONF_INCLUDE_DISABLED,
@@ -245,6 +246,7 @@ class NotesVaultOptionsFlow(OptionsFlow):
                     EntitySelectorConfig(multiple=True)
                 ),
                 vol.Required(CONF_WEBDAV): BooleanSelector(),
+                vol.Required(CONF_HISTORY): BooleanSelector(),
             }
         )
         return self.async_show_form(

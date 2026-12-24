@@ -27,6 +27,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.notes_vault.const import (
     CONF_FOLDER,
+    CONF_HISTORY,
     DEFAULT_OPTIONS,
     DOMAIN,
 )
@@ -53,7 +54,8 @@ def vault_dir(tmp_path: Path) -> Path:
 @pytest.fixture
 def options() -> dict:
     """Options for the entry. Override in a test module to change the filters."""
-    return dict(DEFAULT_OPTIONS)
+    # The log runs Git, which only its own tests need.
+    return {**DEFAULT_OPTIONS, CONF_HISTORY: False}
 
 
 @pytest.fixture
