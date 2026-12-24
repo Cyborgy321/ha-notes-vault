@@ -86,6 +86,12 @@ The editor has two modes, remembered per browser:
 
 **Pictures** can be pasted, dropped in, or picked with the toolbar, in the text or in a table cell. They're stored in the vault's hidden `.images/` folder and written as `![[name.png]]`; `![[name.png|300]]` sets a width. In Formatted mode, click a picture to select it: drag its corner to resize it, or drag the picture to another line or table cell. The toolbar then has buttons for its size, moving it up or down, and deleting it. A picture no note has used for 5 days is deleted, and old versions in the trash don't count. Obsidian doesn't see hidden folders, so these pictures only show in Home Assistant.
 
+**Files** of any kind, up to 1 GB each, attach the same way: drop or paste them, or use the paperclip in the toolbar. The note shows a box with the name and size, and clicking it downloads the file. They're stored in the vault's hidden `.files/` folder and written as `![[name.pdf|Boiler manual.pdf]]`, where the part after the `|` is the name shown and downloaded. In Formatted mode, Backspace after a box takes it out of the note, and a file no note has used for 5 days is deleted. A picture added with the paperclip is attached as a file instead of shown.
+
+- Only administrators can attach files. Anyone who can sign in to Home Assistant can download one if they have its link, so don't attach anything secret.
+- Files are part of every Home Assistant backup, so large ones make backups larger.
+- A proxy or tunnel in front of Home Assistant can have a lower limit than 1 GB. On your home network there's only this one.
+
 The width button at the top of the panel switches between a normal, a wide and a full-width note. Your choice is remembered per browser.
 
 In the reading view you can copy code blocks and table cells. Administrators can also tick tasks, and follow a link to a missing note to create it.

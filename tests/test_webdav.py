@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import base64
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from homeassistant.core import HomeAssistant
 
 from custom_components.notes_vault.manager import NotesVault
+from custom_components.notes_vault.vault import Vault
 
 ROOT = "/api/notes_vault/dav"
 
@@ -136,3 +138,25 @@ async def test_editing_a_generated_note(
     note = await manager.async_get_note(("entity", home["light"].id))
     assert "- Bulb: E27" in note["note"]
     assert note["template"] is None
+
+
+async def test_large_files_go_both_ways(
+    manager: NotesVault, vault_dir: Path, dav
+) -> None:
+    """What is too large to hold in memory comes and goes in pieces."""
+    data = bytes(range(256)) * 12_000
+    assert (await dav("PUT", "/vault/Big.zip", data=data)).status == 201
+    assert (vault_dir / "Big.zip").read_bytes() == data
+    resp = await dav("GET", "/vault/Big.zip")
+    assert await resp.read() == data
+    assert resp.content_length == len(data)
+    assert resp.headers["ETag"] == (await dav("HEAD", "/vault/Big.zip")).headers["ETag"]
+    assert (await dav("PUT", "/vault/None/Big.zip", data=data)).status == 409
+    with patch("custom_components.notes_vault.files.MAX_FILE", 10):
+        assert (await dav("PUT", "/vault/Big.zip", data=data)).status == 413
+    # A disk filling up stops large files, and still lets notes through.
+    with patch.object(Vault, "free_space", return_value=1000):
+        assert (await dav("PUT", "/vault/Big.zip", data=data)).status == 507
+        assert (await dav("PUT", "/vault/Small.md", data=b"note")).status == 201
+    assert (vault_dir / "Big.zip").read_bytes() == data
+    assert not list(vault_dir.rglob(".~*"))

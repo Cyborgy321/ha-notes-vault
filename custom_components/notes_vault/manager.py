@@ -96,6 +96,7 @@ from .templates import (
 )
 from .vault import (
     MARKDOWN_SUFFIX,
+    Incoming,
     InvalidPathError,
     Note,
     NotFoundError,
@@ -436,7 +437,7 @@ class NotesVault:
         self._store: Store[dict[str, dict[str, str]]] = Store(
             hass, 1, f"{DOMAIN}.prefill"
         )
-        #: When each picture was first seen without a note using it. Kept across
+        #: When each picture or file was first seen without a note using it. Kept across
         #: restarts, or a Home Assistant restarted often would never clean up.
         self._images_store: Store[dict[str, float]] = Store(hass, 1, f"{DOMAIN}.images")
         self.lock = asyncio.Lock()
@@ -1648,24 +1649,56 @@ class NotesVault:
             stored = await self.hass.async_add_executor_job(
                 self.vault.add_image, data, name
             )
-            # Added again after its note let go of it: its days start over, or it
-            # could be deleted before the note using it now is saved.
-            unused = await self._images_store.async_load() or {}
-            if stored and unused.pop(stored, None) is not None:
-                await self._images_store.async_save(unused)
+            if stored:
+                await self._async_start_over(stored)
         return stored
 
+    async def async_add_file(self, incoming: Incoming, name: str) -> str:
+        """Keep a file that came in, and return its name."""
+        try:
+            async with self.lock:
+                stored = await self.hass.async_add_executor_job(
+                    self.vault.add_file, incoming, name
+                )
+                await self._async_start_over(stored)
+        except BaseException:
+            await self.hass.async_add_executor_job(incoming.discard)
+            raise
+        return stored
+
+    async def async_file_size(self, name: str) -> int | None:
+        """Return the size of an attached file, or None if it's gone."""
+        try:
+            path = await self.hass.async_add_executor_job(
+                self.vault.attached_file, name
+            )
+            return (await self.hass.async_add_executor_job(path.stat)).st_size
+        except (OSError, VaultError):
+            return None
+
+    async def _async_start_over(self, name: str) -> None:
+        """Forget that a picture or file was unused.
+
+        One added again after its note let go of it could otherwise be deleted before
+        the note using it now is saved.
+        """
+        unused = await self._images_store.async_load() or {}
+        if unused.pop(name, None) is not None:
+            await self._images_store.async_save(unused)
+
     async def async_prune_images(self, _now: datetime | None = None) -> None:
-        """Delete the pictures no note has used for a while."""
+        """Delete the pictures and files no note has used for a while."""
         async with self.lock:
             before = await self._images_store.async_load() or {}
             try:
                 after = await self.hass.async_add_executor_job(
-                    self.vault.prune_images, before, IMAGE_DAYS * 86400
+                    self.vault.prune_unused, before, IMAGE_DAYS * 86400
                 )
             except (OSError, VaultError):
                 # Better a picture too many than one a note still shows.
-                _LOGGER.warning("Could not check for unused pictures", exc_info=True)
+                _LOGGER.warning(
+                    "Could not check for unused pictures and files", exc_info=True
+                )
                 return
             if after != before:
                 await self._images_store.async_save(after)

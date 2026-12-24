@@ -95,6 +95,7 @@ def async_setup_websocket(hass: HomeAssistant) -> None:
         ws_delete,
         ws_mkdir,
         ws_move,
+        ws_file,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -257,3 +258,13 @@ async def ws_mkdir(hass, connection, msg, manager: NotesVault) -> dict[str, Any]
 async def ws_move(hass, connection, msg, manager: NotesVault) -> dict[str, Any]:
     """Rename or move a note or folder, rewriting the links to it."""
     return {"path": await manager.async_move(msg["path"], msg["to"])}
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "notes_vault/file", vol.Required("name"): str}
+)
+@websocket_api.async_response
+@_with_manager
+async def ws_file(hass, connection, msg, manager: NotesVault) -> dict[str, Any]:
+    """Return the size of an attached file, or null if it's gone."""
+    return {"size": await manager.async_file_size(msg["name"])}

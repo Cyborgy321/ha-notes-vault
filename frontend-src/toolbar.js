@@ -24,6 +24,7 @@ const BUTTONS = [
   ["link", "Link", "link-variant", commands.insertLink, "K"],
   ["note", "Link a note", "file-link-outline", commands.insertNoteLink],
   ["picture", "Picture", "image-plus"],
+  ["file", "Attach file", "paperclip"],
   ["table", "Table", "table-plus", commands.insertTable],
   ["divider", "Divider", "minus", commands.insertDivider],
 ];
@@ -107,11 +108,11 @@ const button = (label, title) => {
 
 /**
  * Builds the bar into `parent`. `getView(id)` is the editor a button acts on and
- * `refocus()` returns to it. `onPicture()` picks a picture to add, and without it
- * there's no button for that. `onArrange(action)` does something to the selected
+ * `refocus()` returns to it. `onPick(id)` picks a picture or a file to add, and
+ * without it there are no buttons for that. `onArrange(action)` does something to the selected
  * picture. `onMode(mode)` fires when the switch is used.
  */
-export function createToolbar({ parent, getView, refocus, onPicture, onArrange, onMode }) {
+export function createToolbar({ parent, getView, refocus, onPick, onArrange, onMode }) {
   const mac = /Mac|iPhone|iPad/.test(navigator.platform);
   const bar = document.createElement("div");
   bar.className = "cm-np-bar";
@@ -130,15 +131,15 @@ export function createToolbar({ parent, getView, refocus, onPicture, onArrange, 
   // Only the mouse event: touch scrolling of the row is left alone.
   bar.addEventListener("mousedown", (ev) => ev.preventDefault());
 
-  const buttons = BUTTONS.filter(([id]) => id !== "picture" || onPicture).map(([id, label, icon, command, key, toggle], i) => {
+  const buttons = BUTTONS.filter(([, , , command]) => command || onPick).map(([id, label, icon, command, key, toggle], i) => {
     const el = button(label, key ? `${label} (${mac ? "Cmd" : "Ctrl"}+${key})` : label);
     el.dataset.format = id;
     el.tabIndex = i ? -1 : 0;
     if (toggle) el.setAttribute("aria-pressed", "false");
     el.innerHTML = `<ha-icon icon="mdi:${icon}"></ha-icon>`;
     el.addEventListener("click", () => {
-      if (id === "picture") {
-        onPicture();
+      if (!command) {
+        onPick(id);
         return;
       }
       command(getView(id));

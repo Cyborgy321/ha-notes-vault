@@ -132,6 +132,124 @@ const uploadPicture = async (hass, file) => {
   return result.name;
 };
 
+/* -- Files ------------------------------------------------------------------------- */
+
+const FILE_URL = "/api/notes_vault/files";
+/** The names files are stored under: a longer hash, so a picture can be one too. */
+const ATTACHED = /^[a-z0-9-]+-[0-9a-f]{16}(?:\.[a-z0-9]{1,10})?$/;
+/** The server has the same limit. */
+const LARGEST_FILE = 1024 ** 3;
+const FILE_LINK = "#notes-vault-file=";
+const FILE_KEEP_MS = 5 * 60 * 1000;
+
+/** Files being uploaded, by this page. */
+let uploads = 0;
+
+const fileSizes = new Map();
+/** The size of a file, or null once it's gone. */
+const fileSize = (hass, name) => {
+  const known = fileSizes.get(name);
+  if (known && Date.now() - known.at < FILE_KEEP_MS) return known.promise;
+  const entry = { at: Date.now() };
+  entry.promise = hass
+    .callWS({ type: "notes_vault/file", name })
+    .then(({ size }) => size)
+    .catch((err) => {
+      fileSizes.delete(name);
+      throw err;
+    });
+  fileSizes.set(name, entry);
+  return entry.promise;
+};
+
+const formatSize = (bytes) => {
+  const units = ["bytes", "KB", "MB", "GB"];
+  let at = 0;
+  let size = bytes;
+  while (size >= 1024 && at < units.length - 1) {
+    size /= 1024;
+    at += 1;
+  }
+  return `${at && size < 10 ? size.toFixed(1) : Math.round(size)} ${units[at]}`;
+};
+
+const fileHref = (name, label) => `${FILE_LINK}${name}/${encodeURIComponent(label)}`;
+
+/** Make a link the box a file is shown as. The size is no text, so it isn't copied. */
+const drawFile = (hass, link) => {
+  link.classList.add("nv-file");
+  link.title = "Download";
+  link.draggable = false;
+  fileSize(hass, link.getAttribute("href").slice(FILE_LINK.length).split("/")[0]).then(
+    (size) => {
+      link.dataset.size = size === null ? "File not found" : formatSize(size);
+      link.classList.toggle("nv-gone", size === null);
+    },
+    () => {},
+  );
+};
+
+const downloadFile = async (hass, name, label) => {
+  try {
+    if ((await fileSize(hass, name)) === null) {
+      toast("This file is no longer on the server.");
+      return;
+    }
+    // The browser downloads it by itself, without the login a request from here has.
+    const { path } = await hass.callWS({
+      type: "auth/sign_path",
+      path: `${FILE_URL}/${name}?name=${encodeURIComponent(label)}`,
+      expires: 3600,
+    });
+    const link = document.createElement("a");
+    link.href = hass.hassUrl ? hass.hassUrl(path) : path;
+    link.download = label;
+    link.hidden = true;
+    document.body.append(link);
+    link.click();
+    link.remove();
+  } catch (err) {
+    toast(`The file could not be downloaded: ${err.message || err}`);
+  }
+};
+
+/** Not with fetch, which can't tell how much of a file has been sent. */
+const uploadFile = async (hass, file, { signal, onProgress }) => {
+  if (file.size > LARGEST_FILE) throw new Error(`${file.name} is too large. The limit is 1 GB.`);
+  uploads += 1;
+  try {
+    const { auth } = hass;
+    if (auth.expired) await auth.refreshAccessToken();
+    signal.throwIfAborted();
+    const result = await new Promise((resolve, reject) => {
+      const request = new XMLHttpRequest();
+      request.open("POST", `${auth.data?.hassUrl || ""}${FILE_URL}?name=${encodeURIComponent(file.name || "")}`);
+      request.setRequestHeader("Authorization", `Bearer ${auth.accessToken}`);
+      request.responseType = "json";
+      request.upload.addEventListener("progress", (ev) => onProgress(ev.loaded));
+      request.addEventListener("load", () => {
+        if (request.status === 200 && request.response?.name) resolve(request.response);
+        // A proxy in front of Home Assistant often has a lower limit of its own.
+        else if (request.status === 413 && !request.response?.message) reject(new Error(`${file.name} is larger than the connection to Home Assistant allows. Try it on your home network.`));
+        else reject(new Error(request.response?.message || `${file.name} could not be added.`));
+      });
+      request.addEventListener("error", () => reject(new Error(`${file.name} could not be added. The connection was lost, or the file can't be read.`)));
+      request.addEventListener("abort", () => reject(new DOMException("Stopped", "AbortError")));
+      signal.addEventListener("abort", () => request.abort());
+      request.send(file);
+    });
+    fileSizes.set(result.name, { at: Date.now(), promise: Promise.resolve(result.size) });
+    return result.name;
+  } finally {
+    uploads -= 1;
+  }
+};
+
+/** A file on its way would end up in a note that has moved. */
+const checkUploads = () => {
+  if (uploads) throw new Error("a file is still being added to a note. Try again when it's done.");
+};
+
 /* -- Markdown source scanning ------------------------------------------------------ */
 
 /**
@@ -252,6 +370,10 @@ const renderWikilinks = (text, links, { inPanel, canBrowse, notePaths, missing, 
       const width = /(?:^|\|)(\d{1,4})(?:x\d+)?$/.exec(label || "")?.[1];
       return `<img src="${escapeHtml(url)}" alt="Picture"${width ? ` width="${width}"` : ""}>`;
     }
+    if (bang && ATTACHED.test(target)) {
+      const name = (label || "").trim() || target;
+      return `[${escapeMd(name)}](${mdHref(fileHref(target, name))})`;
+    }
     if (bang) {
       // An Obsidian Base only renders in Obsidian: say what's there instead.
       const base = /^(.*?)\.base(?:#(.+))?$/.exec(match.slice(3, -2).split(/\\?\|/)[0].trim());
@@ -311,7 +433,7 @@ const keepDraft = (session) => {
 };
 
 window.addEventListener("beforeunload", (ev) => {
-  if (!pendingSaves && !drafts.size && ![...liveNotes].some((note) => dirty(note._state.session))) return;
+  if (!pendingSaves && !drafts.size && ![...liveNotes].some((note) => dirty(note._state.session)) && !uploads) return;
   ev.preventDefault();
   ev.returnValue = "";
 });
@@ -360,8 +482,36 @@ const saveWidth = (width) => {
 
 const MDI_COPY = "M19,21H8V7H19M19,5H8A2,2 0 0,0 6,7V21A2,2 0 0,0 8,23H19A2,2 0 0,0 21,21V7A2,2 0 0,0 19,5M16,1H4A2,2 0 0,0 2,3V17H4V3H16V1Z";
 
+const PAPERCLIP = "M16.5,6V17.5A4,4 0 0,1 12.5,21.5A4,4 0 0,1 8.5,17.5V5A2.5,2.5 0 0,1 11,2.5A2.5,2.5 0 0,1 13.5,5V15.5A1,1 0 0,1 12.5,16.5A1,1 0 0,1 11.5,15.5V6H10V15.5A2.5,2.5 0 0,0 12.5,18A2.5,2.5 0 0,0 15,15.5V5A4,4 0 0,0 11,1A4,4 0 0,0 7,5V17.5A5.5,5.5 0 0,0 12.5,23A5.5,5.5 0 0,0 18,17.5V6H16.5Z";
+const PAPERCLIP_URL = `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='${PAPERCLIP}'/%3E%3C/svg%3E")`;
+
+/** The box a file is shown as, while reading and in the editor alike. */
+const FILE_STYLE = `
+  a.nv-file {
+    display: inline-flex; align-items: center; gap: 8px; box-sizing: border-box; max-width: 100%;
+    margin: 2px 0; padding: 6px 12px; border: 1px solid var(--divider-color); border-radius: 8px;
+    color: var(--primary-text-color); background: var(--card-background-color, #fff);
+    text-decoration: none; vertical-align: middle; cursor: pointer;
+    white-space: normal; overflow-wrap: anywhere;
+  }
+  a.nv-file:hover, a.nv-file:focus-visible { background: var(--secondary-background-color); }
+  a.nv-file::before {
+    content: ""; flex: none; width: 18px; height: 18px; background: var(--primary-color);
+    -webkit-mask: ${PAPERCLIP_URL} center / contain no-repeat; mask: ${PAPERCLIP_URL} center / contain no-repeat;
+  }
+  a.nv-file[data-size]::after {
+    content: attr(data-size); flex: none; color: var(--secondary-text-color); font-size: var(--ha-font-size-s, 12px);
+  }
+  a.nv-file.nv-gone { opacity: 0.7; border-style: dashed; }
+  td a.nv-file, th a.nv-file { min-width: 160px; }
+  @media (pointer: coarse) {
+    a.nv-file { min-height: 44px; }
+  }
+`;
+
 /** Styles for what's added inside ha-markdown's shadow root. */
 const MD_STYLE = `
+  ${FILE_STYLE}
   .nv-code, td.nv-cell, th.nv-cell { position: relative; }
   /* Room for the button, so it never covers the text. */
   td.nv-cell, th.nv-cell { padding-inline-end: 32px; }
@@ -455,7 +605,7 @@ const copyButton = (label, getText, announce) => {
  * over: whatever is already done is left alone, so watching for re-renders can't
  * loop. A structure it doesn't recognise just stays plain.
  */
-const decorateMarkdown = (root, { source, missing, onTick, announce }) => {
+const decorateMarkdown = (root, { hass, source, missing, onTick, announce }) => {
   const content = root.querySelector("ha-markdown-element");
   for (const img of root.querySelectorAll(`img[src*="${IMAGE_URL}/"]:not([data-np])`)) {
     img.dataset.np = "";
@@ -488,7 +638,9 @@ const decorateMarkdown = (root, { source, missing, onTick, announce }) => {
     cell.appendChild(copyButton("Copy cell", () => cell.textContent.trim(), announce));
   }
   for (const link of content.querySelectorAll("a[href]")) {
-    if (missing.has(link.getAttribute("href"))) link.classList.add("nv-missing");
+    const href = link.getAttribute("href");
+    if (href.startsWith(FILE_LINK) && !link.classList.contains("nv-file")) drawFile(hass, link);
+    if (missing.has(href)) link.classList.add("nv-missing");
   }
 
   if (!onTick) return;
@@ -510,6 +662,7 @@ const decorateMarkdown = (root, { source, missing, onTick, announce }) => {
 };
 
 const STYLE = `
+  ${FILE_STYLE}
   :host { display: block; }
   ha-expansion-panel { margin-top: 16px; }
   .body { display: flex; flex-direction: column; gap: 8px; }
@@ -1134,6 +1287,12 @@ class NotesVaultNote extends HTMLElement {
             onModeChange: saveMode,
             uploadImage: this.hass.fetchWithAuth ? (file) => uploadPicture(this.hass, file) : undefined,
             imageUrl: (name) => pictureUrl(this.hass, name),
+            attachFile: this.hass.fetchWithAuth ? (file, options) => uploadFile(this.hass, file, options) : undefined,
+            drawFile: (link, name, label) => {
+              link.textContent = label;
+              link.setAttribute("href", fileHref(name, label));
+              drawFile(this.hass, link);
+            },
             onError: toast,
           });
           if (this._focusOnMount) this._editor.focus();
@@ -1343,6 +1502,11 @@ class NotesVaultNote extends HTMLElement {
       ev.preventDefault();
       ev.stopPropagation();
       this._fire("notes-vault-open", { path: decodeURIComponent(href.slice("#notes-vault-path=".length)) });
+    } else if (href.startsWith(FILE_LINK)) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const [name, label] = href.slice(FILE_LINK.length).split("/");
+      if (ATTACHED.test(name)) downloadFile(this.hass, name, decodeURIComponent(label || name));
     } else if (href.startsWith("/config/") || href.startsWith(`${PANEL_PATH}?`)) {
       // Close the more-info dialog if the note is in one, then go.
       ev.preventDefault();
@@ -1491,7 +1655,9 @@ class NotesVaultNote extends HTMLElement {
 
     let body;
     if (s.loading) {
-      body = `<ha-spinner size="small"></ha-spinner>`;
+      // A note left with an upload still running is shown once that's in it.
+      const waiting = uploads && inflight.has(this._targetKey) ? `<span class="empty">A file is still being added to this note…</span>` : "";
+      body = `<ha-spinner size="small"></ha-spinner>${waiting}`;
     } else if (session) {
       const form = s.plain ? `<ha-form></ha-form>` : "";
       const editor = s.plain ? "" : `<div class="editor-slot"></div>`;
@@ -1649,6 +1815,7 @@ class NotesVaultNote extends HTMLElement {
     this._clamp();
 
     const options = {
+      hass: this.hass,
       // The note as it is now: ticking changes it without redrawing.
       source: () => s.note,
       missing,
@@ -2099,6 +2266,8 @@ class NotesVaultPanel extends HTMLElement {
       data: { name: isFolder ? baseName(path) : baseName(path).replace(/\.md$/, ""), folder: parentOf(path) },
       excludeFolder: isFolder ? path : null,
       run: async ({ name, folder }) => {
+        checkUploads();
+        await Promise.allSettled([...inflight.values()]);
         const to = [folder, isFolder ? name : `${name.replace(/\.md$/, "")}.md`].filter(Boolean).join("/");
         const result = await this._hass.callWS({ type: "notes_vault/move", path, to });
         await this._loadTree();
@@ -2293,6 +2462,12 @@ class NotesVaultPanel extends HTMLElement {
       if (p === path) return to;
       return isFolder && p?.startsWith(`${path}/`) ? to + p.slice(path.length) : null;
     };
+    try {
+      checkUploads();
+    } catch (err) {
+      toast(`Not moved: ${err.message}`);
+      return;
+    }
     const note = moved(this._path) && this.shadowRoot.querySelector(".main notes-vault-note");
     // Nothing typed or ticked in it until it's open from its new place.
     if (note) note.inert = true;

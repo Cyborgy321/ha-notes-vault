@@ -6,6 +6,7 @@ integration calls them through the executor.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import re
@@ -13,6 +14,7 @@ import shutil
 import tempfile
 import time
 from collections.abc import Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -47,6 +49,17 @@ IMAGE_TYPES = {
 _IMAGE_NAME = re.compile(
     rf"[a-z0-9-]{{1,40}}-[0-9a-f]{{10}}\.(?:{'|'.join(IMAGE_TYPES)})"
 )
+
+#: Files attached to notes, out of sight like the pictures.
+FILE_FOLDER = ".files"
+#: A name `add_file` gives out. The longer hash tells one from a picture's name, so a
+#: picture can be attached as a file too.
+_FILE_NAME = re.compile(r"[a-z0-9-]{1,40}-[0-9a-f]{16}(?:\.[a-z0-9]{1,10})?")
+
+#: What every write goes through on its way to its own name, in one rename.
+_TEMP_PREFIX, _TEMP_SUFFIX = ".~", ".tmp"
+#: How old one has to be to be left over from a crash rather than still arriving.
+_TEMP_AGE = 86400
 
 
 class VaultError(Exception):
@@ -100,6 +113,70 @@ def safe_name(name: str) -> str:
 def is_image_name(name: str) -> bool:
     """Return whether this is the name of a picture `add_image` stored."""
     return _IMAGE_NAME.fullmatch(name) is not None
+
+
+def is_file_name(name: str) -> bool:
+    """Return whether this is the name of a file `add_file` stored."""
+    return _FILE_NAME.fullmatch(name) is not None
+
+
+def _is_temp(name: str) -> bool:
+    return name.startswith(_TEMP_PREFIX) and name.endswith(_TEMP_SUFFIX)
+
+
+def _slug(name: str) -> str:
+    """Turn a file name into something safe in an address and in a note."""
+    slug = re.sub(r"[^a-z0-9]+", "-", PurePosixPath(name).stem.lower())
+    return slug.strip("-")[:40].strip("-")
+
+
+class Incoming:
+    """A file on its way in, written to disk as it arrives rather than held in memory."""
+
+    def __init__(self, vault: Vault) -> None:
+        """Start an empty file, out of sight in the root of the vault."""
+        vault.ensure()
+        fd, tmp = tempfile.mkstemp(
+            dir=vault.root, prefix=_TEMP_PREFIX, suffix=_TEMP_SUFFIX
+        )
+        self._handle = os.fdopen(fd, "wb")
+        self._vault = vault
+        self._name = Path(tmp).name
+        self._hash = hashlib.sha256()
+        self.size = 0
+
+    @property
+    def path(self) -> Path:
+        """Where it is. The vault's folder can be renamed while a file comes in."""
+        return self._vault.root / self._name
+
+    @property
+    def digest(self) -> str:
+        """The hash of what came in."""
+        return self._hash.hexdigest()
+
+    def write(self, data: bytes | bytearray) -> None:
+        """Add a piece."""
+        self._handle.write(data)
+        self._hash.update(data)
+        self.size += len(data)
+
+    def move_to(self, target: Path) -> None:
+        """Give the finished file its place."""
+        self._handle.close()
+        try:
+            self.path.replace(target)
+        except OSError as err:
+            # A folder in the vault can be another disk.
+            if err.errno != errno.EXDEV:
+                raise
+            shutil.move(self.path, target)
+
+    def discard(self) -> None:
+        """Forget it. Safe after `move_to`."""
+        with suppress(OSError):  # A full disk fails the last write again on close.
+            self._handle.close()
+        self.path.unlink(missing_ok=True)
 
 
 def image_suffix(data: bytes) -> str | None:
@@ -265,6 +342,8 @@ class Vault:
         entries: list[FileInfo] = []
         with os.scandir(full) as it:
             for entry in it:
+                if _is_temp(entry.name):
+                    continue
                 # Every write goes through a temporary file renamed into place, so
                 # one can vanish between the listing and the stat. It was never a
                 # note anyway.
@@ -317,10 +396,8 @@ class Vault:
         """Read a text file."""
         return self.read_bytes(path).decode("utf-8", errors="replace")
 
-    def write_bytes(
-        self, path: str, data: bytes | bytearray, *, make_parents: bool = True
-    ) -> bool:
-        """Write a file atomically. Return True if the file did not exist before."""
+    def _writable(self, path: str, make_parents: bool) -> Path:
+        """Return where a file goes, once it can go there."""
         full = self.resolve(path)
         if full == self.root.resolve() or full.is_dir():
             raise ConflictError(path)
@@ -328,8 +405,31 @@ class Vault:
             full.parent.mkdir(parents=True, exist_ok=True)
         elif not full.parent.is_dir():
             raise ConflictError(path)
+        return full
+
+    def place(
+        self, incoming: Incoming, path: str, *, make_parents: bool = True
+    ) -> bool:
+        """Put a file that came in where it goes. Return True if it's a new one."""
+        full = self._writable(path, make_parents)
         created = not full.exists()
-        fd, tmp = tempfile.mkstemp(dir=full.parent, prefix=".~", suffix=".tmp")
+        incoming.move_to(full)
+        return created
+
+    def free_space(self) -> int:
+        """Return how many bytes the disk with the vault has left."""
+        self.ensure()
+        return shutil.disk_usage(self.root).free
+
+    def write_bytes(
+        self, path: str, data: bytes | bytearray, *, make_parents: bool = True
+    ) -> bool:
+        """Write a file atomically. Return True if the file did not exist before."""
+        full = self._writable(path, make_parents)
+        created = not full.exists()
+        fd, tmp = tempfile.mkstemp(
+            dir=full.parent, prefix=_TEMP_PREFIX, suffix=_TEMP_SUFFIX
+        )
         try:
             with os.fdopen(fd, "wb") as handle:
                 handle.write(data)
@@ -521,7 +621,7 @@ class Vault:
         results.sort(key=lambda r: (-r[0], r[1]["path"]))
         return [r for _, r in results[:limit]]
 
-    # -- Pictures ------------------------------------------------------------------
+    # -- Pictures and files --------------------------------------------------------
 
     def add_image(self, data: bytes, name: str = "") -> str | None:
         """Store a picture and return its name, or None if it isn't one.
@@ -532,8 +632,7 @@ class Vault:
         suffix = image_suffix(data)
         if suffix is None:
             return None
-        slug = re.sub(r"[^a-z0-9]+", "-", PurePosixPath(name).stem.lower())
-        slug = slug.strip("-")[:40].strip("-") or "image"
+        slug = _slug(name) or "image"
         digest = hashlib.sha256(data).hexdigest()[:10]
         stored = f"{slug}-{digest}.{suffix}"
         path = f"{IMAGE_FOLDER}/{stored}"
@@ -548,33 +647,66 @@ class Vault:
             raise NotFoundError(name)
         return full
 
-    def prune_images(
+    def add_file(self, incoming: Incoming, name: str = "") -> str:
+        """Keep a file that came in, and return the name notes refer to it by.
+
+        Named like a picture, so the same file is stored once here too.
+        """
+        suffix = PurePosixPath(name).suffix.lower()
+        if not re.fullmatch(r"\.[a-z0-9]{1,10}", suffix):
+            suffix = ""
+        stored = f"{_slug(name) or 'file'}-{incoming.digest[:16]}{suffix}"
+        path = f"{FILE_FOLDER}/{stored}"
+        if self.exists(path):
+            incoming.discard()
+        else:
+            self.place(incoming, path)
+        return stored
+
+    def attached_file(self, name: str) -> Path:
+        """Return where an attached file is."""
+        full = self.resolve(f"{FILE_FOLDER}/{name}")
+        if not is_file_name(name) or not full.is_file():
+            raise NotFoundError(name)
+        return full
+
+    def prune_unused(
         self, unused: dict[str, float], max_age: float, now: float | None = None
     ) -> dict[str, float]:
-        """Delete pictures no note has used for `max_age` seconds.
+        """Delete pictures and files no note has used for `max_age` seconds.
 
         `unused` is when each was first seen unused, as the last call returned it.
         Notes in the trash don't count. A note that can't be read raises, rather than
         passing for one without pictures.
         """
-        if not self.resolve(IMAGE_FOLDER).is_dir():
-            return {}
+        for left in self.root.glob(f"{_TEMP_PREFIX}*{_TEMP_SUFFIX}"):
+            # An upload cut off by a crash or a power cut.
+            with suppress(OSError):
+                if time.time() - left.stat().st_mtime > _TEMP_AGE:
+                    left.unlink()
         now = time.time() if now is None else now
-        pictures = {
-            name: entry.mtime
-            for entry in self.list_dir(IMAGE_FOLDER)
-            if not entry.is_dir
-            and is_image_name(name := PurePosixPath(entry.path).name)
-        }
-        if not pictures:
+        found: dict[str, FileInfo] = {}
+        for folder, is_ours in (
+            (IMAGE_FOLDER, is_image_name),
+            (FILE_FOLDER, is_file_name),
+        ):
+            if not self.resolve(folder).is_dir():
+                continue
+            for entry in self.list_dir(folder):
+                name = PurePosixPath(entry.path).name
+                if not entry.is_dir and is_ours(name):
+                    found[name] = entry
+        if not found:
             return {}
-        names = set(pictures)
+        names = set(found)
         for path in self.iter_markdown():
-            names.difference_update(_IMAGE_NAME.findall(self.read_text(path)))
+            text = self.read_text(path)
+            names.difference_update(_IMAGE_NAME.findall(text))
+            names.difference_update(_FILE_NAME.findall(text))
         kept: dict[str, float] = {}
         for name in names:
             since = unused.get(name)
-            if now < pictures[name]:
+            if now < found[name].mtime:
                 # The clock is behind, as on a Raspberry Pi that just started. Its
                 # time would make the picture look unused for years once it's right.
                 if since is not None:
@@ -583,7 +715,7 @@ class Vault:
             # A clock that was ahead must not keep a picture around for good.
             since = now if since is None else min(since, now)
             if now - since >= max_age:
-                self.image_file(name).unlink()
+                self.resolve(found[name].path).unlink()
             else:
                 kept[name] = since
         return kept

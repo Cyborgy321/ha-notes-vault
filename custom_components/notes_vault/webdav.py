@@ -8,6 +8,7 @@ is what remotely-save and most desktop clients can send.
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import logging
 import mimetypes
@@ -25,6 +26,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.http import HomeAssistantView
 
 from .const import CONF_WEBDAV, DAV_COLLECTION, DAV_URL
+from .files import PIECE, TooLargeError, async_receive, async_send
 from .manager import NotesVault, loaded_manager
 from .vault import (
     ConflictError,
@@ -36,9 +38,6 @@ from .vault import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-#: Upper bound for one uploaded file. Attachments are the only thing that gets close.
-MAX_UPLOAD = 256 * 1024 * 1024
 
 ALLOW = "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK"
 _UNAUTHORIZED_HEADERS = {
@@ -325,16 +324,21 @@ class NotesVaultDavView(HomeAssistantView):
     async def _do_get(
         self, request: web.Request, manager: NotesVault, path: str | None
     ) -> web.StreamResponse:
-        return await self._get(manager, path, head=False)
+        return await self._get(request, manager, path, head=False)
 
     async def _do_head(
         self, request: web.Request, manager: NotesVault, path: str | None
     ) -> web.StreamResponse:
-        return await self._get(manager, path, head=True)
+        return await self._get(request, manager, path, head=True)
 
     async def _get(
-        self, manager: NotesVault, path: str | None, *, head: bool
-    ) -> web.Response:
+        self,
+        request: web.Request,
+        manager: NotesVault,
+        path: str | None,
+        *,
+        head: bool,
+    ) -> web.StreamResponse:
         if path is None:
             return web.Response(status=200, text=f"{DAV_COLLECTION}/\n")
         vault = manager.vault
@@ -359,6 +363,9 @@ class NotesVaultDavView(HomeAssistantView):
         if head:
             headers[hdrs.CONTENT_LENGTH] = str(info.size)
             return web.Response(status=200, headers=headers)
+        if info.size > PIECE:
+            # An attached file can be more than the memory there is to spare.
+            return await async_send(self.hass, request, vault.resolve(path), headers)
         body = await self._run(vault.read_bytes, path)
         return web.Response(status=200, body=body, headers=headers)
 
@@ -367,23 +374,29 @@ class NotesVaultDavView(HomeAssistantView):
     ) -> web.Response:
         if not path:
             return web.Response(status=405)
-        chunks = bytearray()
-        async for chunk in request.content.iter_chunked(64 * 1024):
-            chunks.extend(chunk)
-            if len(chunks) > MAX_UPLOAD:
-                return web.Response(status=413)
-        async with manager.lock:
-            try:
-                current = await self._run(manager.vault.stat, path)
-            except NotFoundError:
-                current = None
-            if _precondition_failed(request, current):
-                return web.Response(status=412)
-            created = await self._run(
-                manager.vault.write_bytes, path, chunks, make_parents=False
-            )
-            if created:
-                await self._run(manager.index_file, path)
+        try:
+            incoming = await async_receive(self.hass, manager.vault, request.content)
+        except TooLargeError:
+            return web.Response(status=413)
+        except OSError as err:
+            if err.errno != errno.ENOSPC:
+                raise
+            return web.Response(status=507)
+        try:
+            async with manager.lock:
+                try:
+                    current = await self._run(manager.vault.stat, path)
+                except NotFoundError:
+                    current = None
+                if _precondition_failed(request, current):
+                    return web.Response(status=412)
+                created = await self._run(
+                    manager.vault.place, incoming, path, make_parents=False
+                )
+                if created:
+                    await self._run(manager.index_file, path)
+        finally:
+            await self._run(incoming.discard)
         manager.file_changed(path, "webdav")
         info = await self._run(manager.vault.stat, path)
         return web.Response(

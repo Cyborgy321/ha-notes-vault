@@ -1,6 +1,7 @@
 /*
- * Pictures in the editor: pasting, dropping and picking them, and showing the ones
- * a note holds. A picture is written as `![[name.png]]`, the way Obsidian does.
+ * Pictures and files in the editor: pasting, dropping and picking them, and showing
+ * the ones a note holds. A picture is written as `![[name.png]]`, the way Obsidian
+ * does, and any other file as `![[name.pdf|What it was called.pdf]]`.
  */
 
 import { syntaxTree } from "@codemirror/language";
@@ -15,6 +16,16 @@ export const PICTURES = "image/png,image/jpeg,image/gif,image/webp,image/avif";
 const NAME = /^[a-z0-9-]+-[0-9a-f]{10}\.(?:png|jpg|gif|webp|avif)$/;
 export const isPicture = (target) => NAME.test(target);
 
+/** Larger ones are attached as files, which have more room. */
+const LARGEST_PICTURE = 25 * 1024 * 1024;
+
+/** The names files are stored under: a longer hash, so a picture can be one too. */
+const FILE = /^[a-z0-9-]+-[0-9a-f]{16}(?:\.[a-z0-9]{1,10})?$/;
+export const isFile = (target) => FILE.test(target);
+
+/** What a file is called, without what would end or change the link it's put in. */
+const fileLabel = (name) => [...name.replace(/[[\]|\\`<>^#\s]+/g, " ").trim()].slice(0, 150).join("") || "File";
+
 /** The width in `![[name.png|300]]`, which can follow a caption: `|Fuse box|300`. */
 export const pictureWidth = (label) => /(?:^|\|)(\d{1,4})(?:x\d+)?$/.exec(label || "")?.[1] || "";
 
@@ -22,6 +33,14 @@ export const pictureWidth = (label) => /(?:^|\|)(\d{1,4})(?:x\d+)?$/.exec(label 
 export const isCode = (state, pos) => {
   for (let node = syntaxTree(state).resolveInner(pos, 1); node; node = node.parent) {
     if (/Code(?!Mark)/.test(node.name)) return true;
+  }
+  return false;
+};
+
+/** Whether a place is in a table's text, as it is with the plain Markdown shown. */
+const isInTable = (state, pos) => {
+  for (let node = syntaxTree(state).resolveInner(pos, -1); node; node = node.parent) {
+    if (node.name === "Table") return true;
   }
   return false;
 };
@@ -94,25 +113,102 @@ export class PictureWidget extends WidgetType {
   }
 }
 
-/** The cursor steps over a picture, and Backspace takes it whole, as if one letter. */
+/** The box a file is shown as. The note element downloads it when it's clicked. */
+export class FileWidget extends WidgetType {
+  /** `drawFile(link, name, label)` makes a link into the box, size and all. */
+  constructor(name, label, drawFile) {
+    super();
+    this.name = name;
+    this.label = label;
+    this.drawFile = drawFile;
+  }
+
+  eq(other) {
+    return other.name === this.name && other.label === this.label;
+  }
+
+  toDOM() {
+    const link = document.createElement("a");
+    link.className = "cm-np-file";
+    this.drawFile(link, this.name, this.label);
+    return link;
+  }
+
+  ignoreEvent(ev) {
+    return !/^dr(?:ag|op)/.test(ev.type);
+  }
+}
+
+/** The cursor steps over a picture or a file, and Backspace takes it whole, as if one letter. */
 export const solidPictures = EditorView.atomicRanges.of((view) => {
   const found = [];
   for (const match of view.state.doc.toString().matchAll(/!\[\[([^\]|\n]+)(?:\|[^\]\n]*)?\]\]/g)) {
-    if (isPicture(match[1].trim()) && !isCode(view.state, match.index)) found.push(Decoration.mark({}).range(match.index, match.index + match[0].length));
+    const name = match[1].trim();
+    if ((isPicture(name) || isFile(name)) && !isCode(view.state, match.index)) found.push(Decoration.mark({}).range(match.index, match.index + match[0].length));
   }
   return RangeSet.of(found);
 });
 
+/** What is on its way in one go: how far it is, and a button to stop it. */
+class Upload {
+  constructor(files) {
+    this.files = files;
+    this.done = files.map(() => 0);
+    this.stop = new AbortController();
+    this.shown = new Set();
+  }
+
+  get text() {
+    const [first] = this.files;
+    const what = this.files.length > 1 ? `${this.files.length} files` : first.type.startsWith("image/") ? "picture" : fileLabel(first.name);
+    const total = this.files.reduce((sum, file) => sum + file.size, 0);
+    const done = this.done.reduce((sum, bytes) => sum + bytes, 0);
+    // All of it sent is not all of it stored.
+    return `Adding ${what}…${done && total ? ` ${Math.min(99, Math.floor((done / total) * 100))}%` : ""}`;
+  }
+
+  progress(index, bytes) {
+    this.done[index] = bytes;
+    for (const el of this.shown) el.textContent = this.text;
+  }
+
+  /** A line saying how far it is, which keeps itself up to date. */
+  draw() {
+    const el = document.createElement("span");
+    el.className = "cm-np-uploading";
+    const text = document.createElement("span");
+    text.textContent = this.text;
+    this.shown.add(text);
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.className = "cm-np-cancel";
+    cancel.textContent = "Cancel";
+    cancel.addEventListener("mousedown", (ev) => ev.preventDefault());
+    cancel.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.stop.abort();
+    });
+    el.append(text, cancel);
+    return el;
+  }
+}
+
 class UploadWidget extends WidgetType {
-  eq() {
-    return true;
+  constructor(upload) {
+    super();
+    this.upload = upload;
+  }
+
+  eq(other) {
+    return other.upload === this.upload;
   }
 
   toDOM() {
-    const el = document.createElement("span");
-    el.className = "cm-np-uploading";
-    el.textContent = "Adding picture…";
-    return el;
+    return this.upload.draw();
+  }
+
+  ignoreEvent() {
+    return true;
   }
 }
 
@@ -127,7 +223,7 @@ const waiting = StateField.define({
     for (const effect of tr.effects) {
       if (effect.is(start)) {
         const { id, pos } = effect.value;
-        set = set.update({ add: [Decoration.widget({ widget: new UploadWidget(), side: 1, id }).range(pos)] });
+        set = set.update({ add: [Decoration.widget({ widget: new UploadWidget(id), side: 1, id }).range(pos)] });
       } else if (effect.is(finish)) {
         set = set.update({ filter: (_from, _to, value) => value.spec.id !== effect.value });
       }
@@ -137,20 +233,27 @@ const waiting = StateField.define({
   provide: (field) => EditorView.decorations.from(field),
 });
 
-const accepted = (file) => PICTURES.split(",").includes(file.type);
-const filesIn = (transfer) => [...(transfer?.files || [])];
+const accepted = (file) => PICTURES.split(",").includes(file.type) && file.size <= LARGEST_PICTURE;
+
+/** The files in a paste or drop. A folder looks like one, but can't be read. */
+export const filesIn = (transfer) => {
+  const folders = [...(transfer?.items || [])].filter((item) => item.kind === "file").map((item) => !!item.webkitGetAsEntry?.()?.isDirectory);
+  const files = [...(transfer?.files || [])];
+  return folders.length === files.length ? files.filter((_file, i) => !folders[i]) : files;
+};
 
 /** Hands files pasted or dropped on an editor to `add(files, position)`. */
 const receive = (add) =>
   EditorView.domEventHandlers({
     paste(ev, view) {
-      const files = filesIn(ev.clipboardData).filter((file) => file.type.startsWith("image/"));
+      const files = filesIn(ev.clipboardData);
       // Cells copied from a spreadsheet come with a picture of themselves.
       if (!files.length || ev.clipboardData.getData("text/plain").trim()) return false;
       ev.preventDefault();
       const range = view.state.selection.main;
-      if (!range.empty && files.some(accepted)) view.dispatch({ changes: { from: range.from, to: range.to }, userEvent: "delete" });
-      add(files, view.state.selection.main.head);
+      // A file takes longer and can be stopped, so what's selected stays before it.
+      if (!range.empty && files.every(accepted)) view.dispatch({ changes: { from: range.from, to: range.to }, userEvent: "delete" });
+      add(files, view.state.selection.main.to);
       return true;
     },
     dragover(ev) {
@@ -158,45 +261,60 @@ const receive = (add) =>
       return false;
     },
     drop(ev, view) {
-      const files = filesIn(ev.dataTransfer);
-      if (!files.length) return false;
+      if (!ev.dataTransfer?.files.length) return false;
       ev.preventDefault();
-      add(files, view.posAtCoords({ x: ev.clientX, y: ev.clientY }, false));
+      add(filesIn(ev.dataTransfer), view.posAtCoords({ x: ev.clientX, y: ev.clientY }, false));
       return true;
     },
   });
 
 /**
- * `upload(file)` stores a picture and resolves to its name; `onError(message)` says
- * why one couldn't be. `getView()` is the note's editor.
+ * `upload(file)` stores a picture and resolves to its name, and
+ * `attach(file, {signal, onProgress})` does so for any other file. `onError(message)`
+ * says why one couldn't be. `getView()` is the note's editor.
  */
-export const createPictures = ({ upload, onError, getView }) => {
+export const createPictures = ({ upload, attach, onError, getView }) => {
   const running = new Set();
   let closed = false;
 
-  /** Upload files and put them at a position, wherever that has moved to by then. */
-  const add = (files, pos, inTable = false) => {
-    const pictures = files.filter(accepted);
-    if (pictures.length < files.length) onError?.("Only PNG, JPEG, GIF, WebP and AVIF pictures can be added.");
-    if (!pictures.length || !upload) return null;
+  /**
+   * Upload files and put them at a position, wherever that has moved to by then.
+   * Pictures are shown, unless `asFiles` says to attach them like the rest.
+   * Returns the upload, with `finished` for when it's all in the note, or null.
+   */
+  const add = (files, pos, inTable = false, asFiles = false) => {
+    if (!files.length) {
+      onError?.("Folders can't be added. Add the files in it, or a zip of it.");
+      return null;
+    }
+    if (!upload || !attach) return null;
     const view = getView();
-    const id = {};
+    const id = new Upload(files);
     view.dispatch({ effects: start.of({ id, pos: Math.min(pos, view.state.doc.length) }) });
-    const job = Promise.allSettled(pictures.map((file) => upload(file))).then((results) => {
-      running.delete(job);
+    const store = async (file, i) => {
+      if (accepted(file) && !asFiles) return [await upload(file)];
+      const name = await attach(file, { signal: id.stop.signal, onProgress: (bytes) => id.progress(i, bytes) });
+      return [name, fileLabel(file.name)];
+    };
+    const job = Promise.allSettled(files.map(store)).then((results) => {
+      running.delete(id);
       if (closed) return;
-      const failed = results.find((result) => result.status === "rejected");
-      if (failed) onError?.(failed.reason?.message || "The picture could not be added.");
+      const failed = results.find((result) => result.status === "rejected" && result.reason?.name !== "AbortError");
+      if (failed) onError?.(failed.reason?.message || "The file could not be added.");
       let at = null;
       view.state.field(waiting).between(0, view.state.doc.length, (from, _to, value) => {
         if (value.spec.id === id) at = from;
       });
-      const names = results.filter((r) => r.status === "fulfilled").map((r) => `![[${r.value}]]`);
-      if (at === null || !names.length) {
+      const stored = results.filter((r) => r.status === "fulfilled").map((r) => r.value);
+      if (at === null && stored.length) onError?.("Not added: the place for it in the note was deleted.");
+      if (at === null || !stored.length) {
         view.dispatch({ effects: finish.of(id) });
         return;
       }
-      let insert = names.join(inTable ? " " : "\n");
+      // A table's rows are one line each, and a bare | would end the cell.
+      const inRow = inTable || isInTable(view.state, at);
+      const bar = inRow ? "\\|" : "|";
+      let insert = stored.map((parts) => `![[${parts.join(bar)}]]`).join(inRow ? " " : "\n");
       // On a line of its own the cursor goes on below, so the picture shows.
       if (!inTable && !view.state.doc.lineAt(at).text.trim()) insert += "\n";
       const { main } = view.state.selection;
@@ -208,8 +326,9 @@ export const createPictures = ({ upload, onError, getView }) => {
         userEvent: "input.paste",
       });
     });
-    running.add(job);
-    return job;
+    id.finished = job;
+    running.add(id);
+    return id;
   };
 
   return {
@@ -221,8 +340,12 @@ export const createPictures = ({ upload, onError, getView }) => {
     },
     /** Resolves once everything on its way is in the note. */
     async settled() {
-      while (running.size) await Promise.all(running);
+      while (running.size) await Promise.all([...running].map((id) => id.finished));
     },
-    close: () => (closed = true),
+    /** Stop what's still on its way: there's no note left to put it in. */
+    close() {
+      closed = true;
+      for (const id of running) id.stop.abort();
+    },
   };
 };

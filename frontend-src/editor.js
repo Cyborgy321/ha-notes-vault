@@ -37,9 +37,12 @@ import {
 import { tags } from "@lezer/highlight";
 import { insertLink, toggleBold, toggleItalic } from "./commands.js";
 import {
+  FileWidget,
   PICTURES,
   PictureWidget,
   createPictures,
+  filesIn,
+  isFile,
   isPicture,
   loadPicture,
   pictureWidth,
@@ -193,7 +196,7 @@ const activeLines = (view) => {
   return lines;
 };
 
-const buildDecorations = (view, resolveLink, drawPicture) => {
+const buildDecorations = (view, resolveLink, drawPicture, drawFile) => {
   const { state } = view;
   const doc = state.doc;
   const active = activeLines(view);
@@ -319,6 +322,11 @@ const buildDecorations = (view, resolveLink, drawPicture) => {
         decorations.push(Decoration.replace({ widget }).range(start, end));
         continue;
       }
+      if (match[1] && isFile(target)) {
+        const widget = new FileWidget(target, match[4] || target, drawFile);
+        decorations.push(Decoration.replace({ widget }).range(start, end));
+        continue;
+      }
       if (isActive(start) || isActive(end)) {
         decorations.push(Decoration.mark({ class: "cm-np-wikisource" }).range(start, end));
         continue;
@@ -337,12 +345,15 @@ const buildDecorations = (view, resolveLink, drawPicture) => {
   return Decoration.set(decorations, true);
 };
 
-/** `drawPicture(name, width, selected)` is the widget for a picture. */
-const livePreview = (resolveLink, drawPicture) =>
+/**
+ * `drawPicture(name, width, selected)` is the widget for a picture, and
+ * `drawFile(link, name, label)` fills in the link that shows a file.
+ */
+const livePreview = (resolveLink, drawPicture, drawFile) =>
   ViewPlugin.fromClass(
     class {
       constructor(view) {
-        this.decorations = buildDecorations(view, resolveLink, drawPicture);
+        this.decorations = buildDecorations(view, resolveLink, drawPicture, drawFile);
       }
 
       update(update) {
@@ -354,7 +365,7 @@ const livePreview = (resolveLink, drawPicture) =>
           update.transactions.some((tr) => tr.effects.some((e) => e.is(refreshLinks))) ||
           syntaxTree(update.startState) !== syntaxTree(update.state)
         ) {
-          this.decorations = buildDecorations(update.view, resolveLink, drawPicture);
+          this.decorations = buildDecorations(update.view, resolveLink, drawPicture, drawFile);
         }
       }
     },
@@ -389,7 +400,11 @@ const renderInline = (text, resolveLink) => {
     .replaceAll("\u0000", "")
     .replace(/`([^`]+)`/g, (_m, inner) => keep(`<code>${escapeHtml(inner)}</code>`))
     .replace(/!\[\[([^\]|]+)(?:\|([^\]]*))?\]\]/g, (match, target, label) => {
-      if (!isPicture(target.trim())) return match;
+      const name = target.trim();
+      if (isFile(name)) {
+        return keep(`<a class="cm-np-file" data-file="${name}">${escapeHtml(label || name)}</a>`);
+      }
+      if (!isPicture(name)) return match;
       const width = pictureWidth(label);
       return keep(`<img alt="Picture" draggable="false" data-nth="${nth++}" data-picture="${escapeHtml(target.trim())}"${width ? ` width="${width}"` : ""}>`);
     })
@@ -573,6 +588,17 @@ const theme = EditorView.theme({
     fontStyle: "italic",
     padding: "0 4px",
   },
+  ".cm-np-cancel": {
+    font: "inherit",
+    fontStyle: "normal",
+    marginInlineStart: "8px",
+    padding: "2px 8px",
+    border: "1px solid var(--divider-color)",
+    borderRadius: "6px",
+    background: "transparent",
+    color: "var(--primary-color)",
+    cursor: "pointer",
+  },
   ".cm-np-table th": {
     fontWeight: "bold",
     backgroundColor: "var(--secondary-background-color)",
@@ -607,6 +633,7 @@ const theme = EditorView.theme({
   "@media (pointer: coarse)": {
     ".cm-np-table-bar button": { width: "42px", height: "42px" },
     ".cm-np-task": { width: "20px", height: "20px" },
+    ".cm-np-cancel": { padding: "8px 14px" },
     ".cm-tooltip.cm-tooltip-autocomplete > ul > li": { padding: "11px 12px" },
   },
 });
@@ -663,8 +690,9 @@ const wikilinkCompletion = (listNotes) => async (context) => {
  * in, which CodeMirror needs to put its styles where they apply. `mode` is
  * "formatted" or "markdown", and `onModeChange(mode)` fires when the user
  * switches, not when `setMode` is called. `uploadImage(file)` stores a picture and
- * resolves to its name, `imageUrl(name)` to its address, and `onError(message)`
- * tells the user what went wrong with one.
+ * resolves to its name, `imageUrl(name)` to its address. `attachFile(file, options)`
+ * stores any other file, and `drawFile(link, name, label)` makes a link into the box
+ * that shows it. `onError(message)` tells the user what went wrong with one.
  */
 export function createEditor({
   parent,
@@ -678,6 +706,8 @@ export function createEditor({
   onModeChange,
   uploadImage,
   imageUrl,
+  attachFile,
+  drawFile,
   onError,
 }) {
   const known = (value) => (value === "markdown" ? "markdown" : "formatted");
@@ -686,11 +716,11 @@ export function createEditor({
   /** The editor of the table cell being edited, if one is. */
   let cell = null;
 
-  const pictures = createPictures({ upload: uploadImage, onError, getView: () => view });
+  const pictures = createPictures({ upload: uploadImage, attach: attachFile, onError, getView: () => view });
 
   const arrange = createArrange({ getView: () => view, getCell: () => cell });
   const preview = [
-    livePreview(resolveLink, (name, width, selected) => new PictureWidget(name, width, selected, imageUrl, arrange)),
+    livePreview(resolveLink, (name, width, selected) => new PictureWidget(name, width, selected, imageUrl, arrange), drawFile),
     solidPictures,
     arrange.extension,
     arrangeTheme,
@@ -730,6 +760,9 @@ export function createEditor({
           for (const img of element.querySelectorAll("img[data-picture]")) {
             loadPicture(img, img.dataset.picture, imageUrl, onResize);
           }
+          for (const link of element.querySelectorAll("a[data-file]")) {
+            drawFile?.(link, link.dataset.file, link.textContent);
+          }
         },
         cellExtensions: (addToCell) => [
           // Not with the list of notes open: it takes a cell, which the margin is
@@ -765,20 +798,21 @@ export function createEditor({
     toolbar.setMode(current);
     updateToolbar();
   };
-  /** Pick pictures from the device, for a phone or anyone who'd rather not drag. */
-  const pickPictures = () => {
+  /** Pick from the device, for a phone or anyone who'd rather not drag. */
+  const pick = (kind) => {
+    const asFiles = kind === "file";
     const active = cell;
     const table = active?.dom.closest(".cm-np-table")?.npTable;
     const { head } = (active || view).state.selection.main;
     const input = document.createElement("input");
     input.type = "file";
-    input.accept = PICTURES;
+    if (!asFiles) input.accept = PICTURES;
     input.multiple = true;
     input.hidden = true;
     const pos = table ? table.cursor() : head;
     input.addEventListener("change", () => {
-      if (table) table.addAt([...input.files], pos);
-      else pictures.add([...input.files], pos);
+      if (table) table.addAt([...input.files], pos, asFiles);
+      else pictures.add([...input.files], pos, false, asFiles);
       input.remove();
     });
     input.addEventListener("cancel", () => input.remove());
@@ -790,7 +824,7 @@ export function createEditor({
     parent,
     getView: (id) => (cell && id !== "undo" && id !== "redo" ? cell : view),
     refocus: () => (cell || view).focus(),
-    onPicture: uploadImage && pickPictures,
+    onPick: uploadImage && attachFile && pick,
     onArrange: arrange.act,
     onMode: (value) => {
       if (value === current) return;
@@ -841,14 +875,14 @@ export function createEditor({
     view.dispatch({ selection: { anchor: end } });
   };
 
-  // A picture dropped beside the text goes to the end, rather than opening in place
+  // A file dropped beside the text goes to the end, rather than opening in place
   // of Home Assistant, which is what a browser does with it otherwise.
   const over = (ev) => ev.dataTransfer?.types.includes("Files") && ev.preventDefault();
   const drop = (ev) => {
     if (ev.defaultPrevented || !ev.dataTransfer?.files.length) return;
     ev.preventDefault();
     focusEnd();
-    pictures.add([...ev.dataTransfer.files], view.state.doc.length);
+    pictures.add(filesIn(ev.dataTransfer), view.state.doc.length);
   };
   parent.addEventListener("dragover", over);
   parent.addEventListener("drop", drop);
@@ -865,7 +899,7 @@ export function createEditor({
     get uploading() {
       return pictures.busy;
     },
-    /** Resolves once pictures on their way are in the text. */
+    /** Resolves once pictures and files on their way are in the text. */
     settled: () => pictures.settled(),
     getValue: () => view.state.doc.toString(),
     /** Replace the text, keeping the cursor where it was as far as possible. */

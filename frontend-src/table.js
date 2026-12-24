@@ -6,6 +6,7 @@
  * mode need to know nothing about it.
  */
 
+import { filesIn } from "./images.js";
 import { isolateHistory, redo, undo } from "@codemirror/commands";
 import { syntaxTree } from "@codemirror/language";
 import { Annotation, EditorState, Prec, StateEffect, StateField } from "@codemirror/state";
@@ -134,9 +135,8 @@ class DrawnTable {
       this.bar.append(button);
     }
     this.status = document.createElement("div");
-    this.status.className = "cm-np-uploading";
+    this.status.className = "cm-np-table-status";
     this.status.setAttribute("role", "status");
-    this.adding = 0;
     this.dom.append(this.scroll, this.status, this.bar);
     this.dom.addEventListener("pointerdown", (ev) => {
       this.press = [ev.clientX, ev.clientY];
@@ -495,9 +495,9 @@ class DrawnTable {
   }
 
   drop(ev) {
-    const files = [...(ev.dataTransfer?.files || [])];
-    if (!files.length || ev.defaultPrevented) return;
+    if (!ev.dataTransfer?.files.length || ev.defaultPrevented) return;
     ev.preventDefault();
+    const files = filesIn(ev.dataTransfer);
     const at = this.cellAt(ev.target);
     if (!at) {
       this.options.addFiles(files, this.model.to);
@@ -519,14 +519,13 @@ class DrawnTable {
   }
 
   /** The editor's own sign of a picture on its way would be behind the table. */
-  async addAt(files, pos) {
-    const job = this.options.addFiles(files, pos, true);
-    if (!job) return;
-    this.adding += 1;
-    this.status.textContent = "Adding picture…";
-    await job;
-    this.adding -= 1;
-    if (!this.adding) this.status.textContent = "";
+  async addAt(files, pos, asFiles = false) {
+    const upload = this.options.addFiles(files, pos, true, asFiles);
+    if (!upload) return;
+    const status = upload.draw();
+    this.status.append(status);
+    await upload.finished;
+    status.remove();
   }
 }
 
@@ -575,7 +574,7 @@ class TableWidget extends WidgetType {
  * `renderInline(text)`, the HTML of a cell; `hydrate(element, onResize)`, which
  * loads the pictures in it; `pressPicture(event, img)`, for a press on one of them;
  * `cellExtensions(addFiles)`, what a cell's editor is
- * made of; `addFiles(files, position, inTable)`; and `onCell(view)`, called with
+ * made of; `addFiles(files, position, inTable, asFiles)`; and `onCell(view)`, called with
  * the editor of the cell in use, or null.
  */
 export const tables = (options) => {

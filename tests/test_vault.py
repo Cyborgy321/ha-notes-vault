@@ -222,7 +222,7 @@ def test_image_names_are_safe(vault: Vault, name: str) -> None:
     assert len(stored) < 60
 
 
-def test_prune_images(vault: Vault) -> None:
+def test_prune_unused(vault: Vault) -> None:
     """Pictures count as used from anywhere but the trash, and get their days."""
     used, loose, trashed = (
         vault.add_image(PNG + bytes([n]), f"{n}.png") for n in range(3)
@@ -234,43 +234,43 @@ def test_prune_images(vault: Vault) -> None:
     vault.write_text("Old.md", f"![[{trashed}]]")
     vault.trash("Old.md")
 
-    unused = vault.prune_images({}, 100, now=1000)
+    unused = vault.prune_unused({}, 100, now=1000)
     assert unused == {loose: 1000, trashed: 1000}
     # Used again: its days start over the next time.
     vault.write_text("New.md", f"![[{loose}]]")
-    unused = vault.prune_images(unused, 100, now=1099)
+    unused = vault.prune_unused(unused, 100, now=1099)
     assert unused == {trashed: 1000}
     vault.delete("New.md")
-    unused = vault.prune_images(unused, 100, now=1100)
+    unused = vault.prune_unused(unused, 100, now=1100)
     assert unused == {loose: 1100}
     left = {e.path.rsplit("/", 1)[-1] for e in vault.list_dir(IMAGE_FOLDER)}
     assert left == {used, loose, "mine.png"}
 
 
-def test_prune_images_with_a_wrong_clock(vault: Vault) -> None:
+def test_prune_unused_with_a_wrong_clock(vault: Vault) -> None:
     """A clock that's behind, then right again, doesn't use up a picture's days."""
     name = vault.add_image(PNG, "x.png")
     os.utime(vault.image_file(name), (5000, 5000))
-    assert vault.prune_images({}, 100, now=10) == {}
-    assert vault.prune_images({name: 6000}, 100, now=10) == {name: 6000}
-    assert vault.prune_images({name: 6000}, 100, now=6050) == {name: 6000}
+    assert vault.prune_unused({}, 100, now=10) == {}
+    assert vault.prune_unused({name: 6000}, 100, now=10) == {name: 6000}
+    assert vault.prune_unused({name: 6000}, 100, now=6050) == {name: 6000}
     # Seen by a clock that was ahead: counted from now.
-    assert vault.prune_images({name: 9999}, 100, now=6050) == {name: 6050}
+    assert vault.prune_unused({name: 9999}, 100, now=6050) == {name: 6050}
 
 
-def test_prune_images_is_quick_on_long_runs(vault: Vault) -> None:
+def test_prune_unused_is_quick_on_long_runs(vault: Vault) -> None:
     """A pasted dump must not hold everything up."""
     vault.add_image(PNG, "x.png")
     vault.write_text("Dump.md", "-" * 200_000 + "a" * 200_000)
     started = time.perf_counter()
-    vault.prune_images({}, 100)
+    vault.prune_unused({}, 100)
     assert time.perf_counter() - started < 5
 
 
-def test_prune_images_keeps_all_when_a_note_is_unreadable(vault: Vault) -> None:
+def test_prune_unused_keeps_all_when_a_note_is_unreadable(vault: Vault) -> None:
     """A failed read must not look like a note without pictures."""
     name = vault.add_image(PNG, "x.png")
     vault.write_text("Note.md", f"![[{name}]]")
     with patch.object(Vault, "read_text", side_effect=OSError), pytest.raises(OSError):
-        vault.prune_images({name: 0}, 1, now=1000)
+        vault.prune_unused({name: 0}, 1, now=1000)
     assert vault.image_file(name).exists()

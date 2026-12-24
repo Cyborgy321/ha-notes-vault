@@ -96,7 +96,13 @@ TRASH_DAYS: Final = 30
 
 #: Where the UI uploads pictures to and shows them from.
 IMAGE_URL: Final = "/api/notes_vault/images"
-#: Days a picture no note uses is kept, in case it's put back.
+#: Where the UI uploads attached files to and downloads them from.
+FILE_URL: Final = "/api/notes_vault/files"
+#: Upper bound for one file, attached or synced. The UI has the same number.
+MAX_FILE: Final = 1024**3
+#: Room to leave on the disk, which Home Assistant needs to keep running.
+KEEP_FREE: Final = 512 * 1024**2
+#: Days a picture or file no note uses is kept, in case it's put back.
 IMAGE_DAYS: Final = 5
-#: Seconds between looks for pictures no note uses.
+#: Seconds between looks for pictures and files no note uses.
 IMAGE_CHECK_INTERVAL: Final = 6 * 3600

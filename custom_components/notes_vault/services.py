@@ -42,6 +42,7 @@ from .vault import (
     FileInfo,
     InvalidPathError,
     NotFoundError,
+    is_file_name,
     is_image_name,
 )
 
@@ -253,6 +254,9 @@ def async_setup_services(hass: HomeAssistant) -> None:
     async def read_file(call: ServiceCall) -> ServiceResponse:
         manager = _manager(hass)
         path = call.data[ATTR_PATH]
+        if is_file_name(path.rsplit("/", 1)[-1]):
+            # An attached file isn't text, and can be too large to answer with.
+            raise _bad_path(path)
         try:
             text = await hass.async_add_executor_job(manager.vault.read_text, path)
             info = await hass.async_add_executor_job(manager.vault.stat, path)
