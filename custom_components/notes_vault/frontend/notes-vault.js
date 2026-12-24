@@ -990,7 +990,8 @@ const decorateMarkdown = (root, { hass, source, missing, onTick, announce }) => 
 const STYLE = `
   ${FILE_STYLE}
   ${DIAGRAM_STYLE}
-  :host { display: block; }
+  /* Positioned, so .live stays in the note. Without it the page grows as tall as the note. */
+  :host { display: block; position: relative; }
   ha-expansion-panel { margin-top: 16px; }
   .body { display: flex; flex-direction: column; gap: 8px; }
   .panel-body { padding: 0 16px 16px; }
