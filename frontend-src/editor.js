@@ -12,7 +12,7 @@
  */
 
 import { autocompletion, completionStatus, closeBrackets, closeBracketsKeymap } from "@codemirror/autocomplete";
-import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { defaultKeymap, history, historyKeymap, redo } from "@codemirror/commands";
 import {
   deleteMarkupBackward,
   insertNewlineContinueMarkup,
@@ -50,7 +50,7 @@ import {
 } from "./images.js";
 import { decorateCallout, diagrams } from "./blocks.js";
 import { arrangeTheme, createArrange, selectedPicture } from "./arrange.js";
-import { redrawTables, tables } from "./table.js";
+import { redrawTables, tableEdit, tables } from "./table.js";
 import { createToolbar } from "./toolbar.js";
 
 const WIKILINK = /(!?)\[\[([^\]|#^\n]+)([#^][^\]|\n]*)?(?:\|([^\]\n]*))?\]\]/g;
@@ -833,6 +833,9 @@ export function createEditor({
     if (known(value) === current) return;
     current = known(value);
     const hadFocus = !!cell;
+    const table = cell?.dom.closest(".cm-np-table")?.npTable;
+    // On from the same place in the text. The note's own cursor is where the cell starts.
+    if (table) view.dispatch({ selection: { anchor: table.cursor() }, annotations: tableEdit.of(true) });
     view.dispatch({ effects: modeSlot.reconfigure(modes[current]) });
     if (hadFocus) view.focus();
     toolbar.setMode(current);
@@ -890,6 +893,8 @@ export function createEditor({
           ...closeBracketsKeymap,
           ...defaultKeymap,
           ...historyKeymap,
+          // On Windows that only has Ctrl+Y.
+          { key: "Mod-Shift-z", run: redo, preventDefault: true },
         ]),
         scrollMargins,
         placeholder(hint || ""),

@@ -180,6 +180,8 @@ const toggleInline = (kind) => (view) => {
     add(...n.close);
   };
   const cursors = new Map();
+  /** The cursors that got a word to type over between the marks. */
+  const words = new Set();
   const found = [];
 
   state.selection.ranges.forEach((range, i) => {
@@ -206,8 +208,15 @@ const toggleInline = (kind) => (view) => {
       kind === "italic"
         ? before % 2 === 1 && after % 2 === 1
         : before >= mark.length && after >= mark.length;
+    const line = state.doc.lineAt(pos);
+    const lead = state.sliceDoc(line.from, pos);
     if (paired) add(pos - mark.length, pos + mark.length);
-    else {
+    else if (kind === "strike" && PREFIX.exec(lead)[0] === lead) {
+      // An empty pair where a line's text starts is a code fence, down to the end.
+      add(pos, pos, `${mark}text${mark}`);
+      cursors.set(i, pos);
+      words.add(i);
+    } else {
       add(pos, pos, mark + mark);
       cursors.set(i, pos);
     }
@@ -244,7 +253,10 @@ const toggleInline = (kind) => (view) => {
 
   const set = state.changes([...changes.values()]);
   const ranges = state.selection.ranges.map((range, i) => {
-    if (cursors.has(i)) return EditorSelection.cursor(set.mapPos(cursors.get(i), -1) + mark.length);
+    if (cursors.has(i)) {
+      const at = set.mapPos(cursors.get(i), -1) + mark.length;
+      return words.has(i) ? EditorSelection.range(at, at + 4) : EditorSelection.cursor(at);
+    }
     if (range.empty) return EditorSelection.cursor(set.mapPos(range.head));
     const from = set.mapPos(range.from, 1);
     return EditorSelection.range(from, Math.max(from, set.mapPos(range.to, -1)));
@@ -337,6 +349,7 @@ const setPrefix = (view, type, level = 0) => {
   const off = type !== "heading" && lines.every((info) => info.type === type);
   const specs = [];
   const zones = [];
+  const chosen = new Set(lines.map((info) => info.line.number));
   // Numbering carries on from a numbered item just above.
   const counts = new Map();
   const first = lines[0]?.line.number;
@@ -362,6 +375,18 @@ const setPrefix = (view, type, level = 0) => {
     const keep = type === "heading" && next ? "" : indent;
     const to = line.from + indent.length + quote.length + marker.length;
     zones.push({ from: line.from, to });
+    if (off && info.rest.trim()) {
+      // Text right below an item is part of it, so it takes a blank line between.
+      const near = (n) => n >= 1 && n <= state.doc.lines && !chosen.has(n) && parseLine(state.doc.line(n)).type;
+      const gap = quote.trimEnd();
+      const above = near(line.number - 1);
+      if (above && above !== "heading") {
+        specs.push({ from: line.from, to, insert: `${gap}\n${keep}${quote}` });
+        if (near(line.number + 1) === "ordered") specs.push({ from: line.to, insert: `\n${gap}` });
+        continue;
+      }
+      if (near(line.number + 1) === "ordered") specs.push({ from: line.to, insert: `\n${gap}` });
+    }
     if (keep + quote + next !== line.text.slice(0, to - line.from)) {
       specs.push({ from: line.from, to, insert: keep + quote + next });
     }
@@ -410,7 +435,10 @@ export const toggleQuote = (view) => {
   for (const line of lines) {
     if (off) {
       const [whole, indent] = /^(\s*)>\s?/.exec(line.text);
-      specs.push({ from: line.from, to: line.from + whole.length, insert: indent });
+      // Text right below a quote is part of it, > or not.
+      const above = line === lines[0] && line.number > 1 && /^\s*>[\s>]*[^\s>]/.test(state.doc.line(line.number - 1).text);
+      const gap = above && line.text.slice(whole.length).trim() ? "\n" : "";
+      specs.push({ from: line.from, to: line.from + whole.length, insert: gap + indent });
       zones.push({ from: line.from, to: line.from + whole.length });
     } else if (!/^\s*>/.test(line.text)) {
       specs.push({ from: line.from, insert: "> " });
@@ -449,6 +477,12 @@ const placeBlock = (state, first, last, text) => {
 const insertionPoint = (state) => {
   const { head } = state.selection.main;
   const all = blocks(state);
+  let quote = null;
+  for (let node = tree(state).resolveInner(state.doc.lineAt(head).to, -1); node; node = node.parent) {
+    if (node.name === "Blockquote") quote = node;
+  }
+  // After a quote or a callout, which a block in the middle would split.
+  if (quote) return { line: state.doc.lineAt(quote.to), empty: false };
   const block = blockAt(all, head, /^(FencedCode|CodeBlock|Table|SetextHeading\d)$/);
   const line = state.doc.lineAt(block ? block.to : head);
   return { line, empty: !block && !line.text.trim() };

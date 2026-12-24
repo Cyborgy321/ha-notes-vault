@@ -45,6 +45,40 @@ const isInTable = (state, pos) => {
   return false;
 };
 
+/** The start of a line that something put before it would turn into plain text. */
+const OPENS_BLOCK = /^(?:#{1,6}[ \t]|`{3}|~{3}|>|[-+*][ \t]|\d+[.)][ \t]|\||([-*_])(?:[ \t]*\1){2,}[ \t]*$)/;
+
+/**
+ * Where to put something so that it doesn't break the block a position is in, or at
+ * the start of: `{at, before, after}`, with the line breaks it takes.
+ */
+const clearOf = (state, start) => {
+  const { doc } = state;
+  const line = doc.lineAt(start);
+  const lead = /^[\s>]*/.exec(line.text)[0];
+  // Further down in a quote, in front of its > is still in it.
+  const within = lead.includes(">") && line.number > 1 && /^\s*>/.test(doc.line(line.number - 1).text);
+  const pos = within ? Math.max(start, line.from + lead.length) : start;
+  const next = `\n${lead.trimEnd()}`;
+  for (let node = syntaxTree(state).resolveInner(pos, 1); node; node = node.parent) {
+    // After a code block, and so after a diagram, rather than in it.
+    if (node.name === "FencedCode" && node.from < pos) {
+      const end = doc.lineAt(node.to);
+      return { at: end.to, before: `${next}\n${lead}`, after: "" };
+    }
+  }
+  const rest = line.text.slice(pos - line.from);
+  const marker = /^[\s>]*\[![^\]\n]+\][+-]?[ \t]*/.exec(line.text);
+  // On the `[!type]` of a callout: the first thing in it, below the title.
+  if (marker && pos > line.from && pos - line.from < marker[0].length) return { at: line.to, before: `\n${lead}`, after: "" };
+  const prefix = line.text.slice(0, pos - line.from);
+  if (/^[\s>]*$/.test(prefix) && OPENS_BLOCK.test(rest.trimStart())) {
+    const gap = `\n${prefix.trimEnd()}\n`;
+    return prefix.trim() ? { at: pos, before: "", after: gap + prefix } : { at: line.from, before: "", after: gap };
+  }
+  return { at: pos, before: "", after: "" };
+};
+
 /** Fill in the address of a picture, or say it's gone. */
 export const loadPicture = (img, name, imageUrl, onResize) => {
   const missing = () => {
@@ -292,7 +326,7 @@ export const createPictures = ({ upload, attach, onError, getView }) => {
     const id = new Upload(files);
     view.dispatch({ effects: start.of({ id, pos: Math.min(pos, view.state.doc.length) }) });
     const store = async (file, i) => {
-      if (accepted(file) && !asFiles) return [await upload(file)];
+      if (accepted(file) && !asFiles) return [await upload(file, { signal: id.stop.signal })];
       const name = await attach(file, { signal: id.stop.signal, onProgress: (bytes) => id.progress(i, bytes) });
       return [name, fileLabel(file.name)];
     };
@@ -318,10 +352,16 @@ export const createPictures = ({ upload, attach, onError, getView }) => {
       // On a line of its own the cursor goes on below, so the picture shows.
       if (!inTable && !view.state.doc.lineAt(at).text.trim()) insert += "\n";
       const { main } = view.state.selection;
+      const here = main.empty && main.head === at;
+      if (!inRow) {
+        const clear = clearOf(view.state, at);
+        at = clear.at;
+        insert = clear.before + insert + clear.after;
+      }
       view.dispatch({
         changes: { from: at, insert },
         effects: finish.of(id),
-        selection: !inTable && main.empty && main.head === at ? { anchor: at + insert.length } : undefined,
+        selection: !inTable && here ? { anchor: at + insert.length } : undefined,
         annotations: inTable ? tableEdit.of(true) : [],
         userEvent: "input.paste",
       });

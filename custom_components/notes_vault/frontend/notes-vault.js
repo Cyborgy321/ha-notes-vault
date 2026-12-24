@@ -135,12 +135,14 @@ const pictureUrl = (hass, name) => {
   return entry.promise;
 };
 
-const uploadPicture = async (hass, file) => {
+const uploadPicture = async (hass, file, { signal } = {}) => {
   const response = await hass.fetchWithAuth(`${IMAGE_URL}?name=${encodeURIComponent(file.name || "")}`, {
     method: "POST",
     body: file,
+    signal,
   });
   const result = await response.json().catch(() => ({}));
+  signal?.throwIfAborted();
   if (!response.ok) throw new Error(result.message || "The picture could not be added.");
   return result.name;
 };
@@ -727,6 +729,7 @@ const DIAGRAM_STYLE = `
     --mermaid-primaryTextColor: var(--primary-text-color);
     --mermaid-textColor: var(--primary-text-color);
     --mermaid-lineColor: var(--secondary-text-color);
+    --mermaid-doneTaskBkgColor: color-mix(in srgb, var(--secondary-text-color) 30%, var(--nv-back));
   }
   .nv-diagram > svg { display: block; margin: 0 auto; height: auto; background: none; }
   .nv-diagram a { cursor: pointer; }
@@ -1367,7 +1370,7 @@ class NotesVaultNote extends HTMLElement {
     } catch (err) {
       Object.assign(state, { deleting: false, confirmDelete: false });
       if (session) session.error = err.message || String(err);
-      else state.error = err.message || String(err);
+      else state.notice = `Not deleted: ${err.message || err}`;
       this._render();
     }
   }
@@ -1542,7 +1545,7 @@ class NotesVaultNote extends HTMLElement {
             hint: "Start writing. Type [[ to link a note, an entity, a device or an area.",
             mode: readMode(),
             onModeChange: saveMode,
-            uploadImage: this.hass.fetchWithAuth ? (file) => uploadPicture(this.hass, file) : undefined,
+            uploadImage: this.hass.fetchWithAuth ? (file, options) => uploadPicture(this.hass, file, options) : undefined,
             imageUrl: (name) => pictureUrl(this.hass, name),
             attachFile: this.hass.fetchWithAuth ? (file, options) => uploadFile(this.hass, file, options) : undefined,
             drawFile: (link, name, label) => {
@@ -1956,11 +1959,11 @@ class NotesVaultNote extends HTMLElement {
         );
       }
       if (menu) extra.push(menu);
-      // Shown once the note turns out not to fit (see _clamp).
-      if (!session && (variant === "card" || variant === "inline")) {
-        onlyShowAll = !extra.length;
-        extra.push(this._button("showAll", "Show all").replace("<ha-button", "<ha-button hidden"));
-      }
+    }
+    // Shown once the note turns out not to fit (see _clamp), to whoever reads it.
+    if (!s.loading && !s.error && !session && (variant === "card" || variant === "inline")) {
+      onlyShowAll = !extra.length;
+      extra.push(this._button("showAll", "Show all").replace("<ha-button", "<ha-button hidden"));
     }
     const actions = extra.join("");
     const only = onlyShowAll ? " data-only-show hidden" : "";
@@ -2385,6 +2388,8 @@ class NotesVaultPanel extends HTMLElement {
     }
     this._renderList();
     if (this._folder && !this._form) this._renderMain();
+    // What was found may have gone or moved.
+    if (this._query.trim()) this._onSearch(this._query);
   }
 
   _allFolders() {
@@ -2528,6 +2533,14 @@ class NotesVaultPanel extends HTMLElement {
         checkUploads();
         await Promise.allSettled([...inflight.values()]);
         const to = [folder, isFolder ? name : `${name.replace(/\.md$/, "")}.md`].filter(Boolean).join("/");
+        const here = isFolder ? { folder: path } : { path };
+        if (to === path) {
+          this._go(here);
+          return;
+        }
+        if ([...drafts.keys()].some((key) => key === path || key.startsWith(`${path}/`))) {
+          throw new Error("There are changes that aren't saved. Open the note to sort them out first.");
+        }
         const result = await this._hass.callWS({ type: "notes_vault/move", path, to });
         await this._loadTree();
         this._go(isFolder ? { folder: result.path } : { path: result.path });
