@@ -846,13 +846,18 @@ const MD_STYLE = `
     user-select: none; -webkit-user-select: none;
   }
   .nv-code > .nv-copy { top: 8px; inset-inline-end: 8px; }
+  /* No taller than a one-line row. Sticking out of the last one, even unseen, it gives
+     the box Home Assistant puts around a table a scroll bar. */
+  .nv-cell > .nv-copy { top: 1px; padding: 2px; }
+  /* That box only ever needs to scroll sideways. */
+  div:has(> table tr) { overflow-y: hidden; }
   .nv-copy svg { width: 16px; height: 16px; fill: currentColor; background: none; color: inherit; }
   .nv-code:hover > .nv-copy, .nv-cell:hover > .nv-copy, .nv-copy:focus-visible, .nv-copy.done { opacity: 1; }
   @media (hover: none) {
     .nv-copy { opacity: 0.7; }
   }
   @media (pointer: coarse) {
-    .nv-copy { padding: 8px; }
+    .nv-copy, .nv-cell > .nv-copy { padding: 8px; }
     td.nv-cell, th.nv-cell { height: 38px; padding-inline-end: 42px; }
     .nv-code > pre { padding-inline-end: 56px; }
     input[type="checkbox"] { width: 20px; height: 20px; vertical-align: middle; }
