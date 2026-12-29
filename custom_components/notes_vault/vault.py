@@ -725,6 +725,18 @@ class Vault:
             raise NotFoundError(name)
         return full
 
+    def attachments(self, text: str) -> dict[str, Path]:
+        """Return where the pictures and files a note uses are, by name."""
+        found: dict[str, Path] = {}
+        for names, where in (
+            (_IMAGE_NAME.findall(text), self.image_file),
+            (_FILE_NAME.findall(text), self.attached_file),
+        ):
+            for name in names:
+                with suppress(VaultError):
+                    found[name] = where(name)
+        return found
+
     def prune_unused(
         self, unused: dict[str, float], max_age: float, now: float | None = None
     ) -> dict[str, float]:

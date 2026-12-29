@@ -161,6 +161,7 @@ const uploadPicture = async (hass, file, { signal } = {}) => {
 /* -- Files ------------------------------------------------------------------------- */
 
 const FILE_URL = "/api/notes_vault/files";
+const EXPORT_URL = "/api/notes_vault/export";
 /** The names files are stored under: a longer hash, so a picture can be one too. */
 const ATTACHED = /^[a-z0-9-]+-[0-9a-f]{16}(?:\.[a-z0-9]{1,10})?$/;
 /** The server has the same limit. */
@@ -215,27 +216,45 @@ const drawFile = (hass, link) => {
   );
 };
 
+/** Have the browser download it by itself, without the login a request from here has. */
+const download = async (hass, url, name) => {
+  const { path } = await hass.callWS({ type: "auth/sign_path", path: url, expires: 3600 });
+  const link = document.createElement("a");
+  link.href = hass.hassUrl ? hass.hassUrl(path) : path;
+  link.download = name;
+  link.hidden = true;
+  document.body.append(link);
+  link.click();
+  link.remove();
+};
+
 const downloadFile = async (hass, name, label) => {
   try {
     if ((await fileSize(hass, name)) === null) {
       toast("This file is no longer on the server.");
       return;
     }
-    // The browser downloads it by itself, without the login a request from here has.
-    const { path } = await hass.callWS({
-      type: "auth/sign_path",
-      path: `${FILE_URL}/${name}?name=${encodeURIComponent(label)}`,
-      expires: 3600,
-    });
-    const link = document.createElement("a");
-    link.href = hass.hassUrl ? hass.hassUrl(path) : path;
-    link.download = label;
-    link.hidden = true;
-    document.body.append(link);
-    link.click();
-    link.remove();
+    await download(hass, `${FILE_URL}/${name}?name=${encodeURIComponent(label)}`, label);
   } catch (err) {
     toast(`The file could not be downloaded: ${err.message || err}`);
+  }
+};
+
+/** Download a note, a folder with everything in it, or without a path the whole vault. */
+const exportNotes = async (hass, path = "") => {
+  try {
+    const url = `${EXPORT_URL}?path=${encodeURIComponent(path)}`;
+    // Asked first, since a download that's refused only says that it failed.
+    const { ok, status } = await hass.fetchWithAuth(url, { method: "HEAD" });
+    if (status === 404) {
+      toast("Nothing to export was found. If Notes Vault was just updated, restart Home Assistant first.");
+      return;
+    }
+    if (!ok) throw new Error(`Home Assistant answered ${status}`);
+    // Named by the server, which knows whether it's a note or a zip.
+    await download(hass, url, "");
+  } catch (err) {
+    toast(`The export failed: ${err.message || err}`);
   }
 };
 
@@ -2066,6 +2085,10 @@ class NotesVaultNote extends HTMLElement {
     this._fire("notes-vault-rename", { path: this._state.path });
   }
 
+  _export() {
+    exportNotes(this.hass, this._state.path);
+  }
+
   _openInHa() {
     const href = haHref(this._state.ha);
     if (href?.startsWith("#notes-vault-entity=")) {
@@ -2304,6 +2327,7 @@ class NotesVaultNote extends HTMLElement {
       if (s.exists && !session && this._hasHistory) extra.push(this._button("history", "History"));
       // Generated notes are named after what they're about, so only the user's
       // own notes can be renamed.
+      if (inPanel && s.exists && !session) extra.push(this._button("export", "Export"));
       if (inPanel && s.exists && !s.ha) extra.push(this._button("rename", "Rename or move"));
       if (inPanel && s.exists && !s.ha) {
         extra.push(
@@ -2628,6 +2652,9 @@ class NotesVaultPanel extends HTMLElement {
         <ha-icon-button slot="actionItems" class="width" data-action="width">
           <ha-icon icon="mdi:arrow-expand-horizontal"></ha-icon>
         </ha-icon-button>
+        <ha-icon-button slot="actionItems" label="Export all notes" data-action="exportAll">
+          <ha-icon icon="mdi:download-outline"></ha-icon>
+        </ha-icon-button>
         <ha-icon-button slot="actionItems" label="New folder" data-action="newFolder">
           <ha-icon icon="mdi:folder-plus-outline"></ha-icon>
         </ha-icon-button>
@@ -2813,6 +2840,7 @@ class NotesVaultPanel extends HTMLElement {
         <div class="card-actions">
           <ha-button size="s" appearance="plain" data-action="newNote">New note here</ha-button>
           <ha-button size="s" appearance="plain" data-action="newFolder">New folder here</ha-button>
+          <ha-button size="s" appearance="plain" data-action="exportFolder">Export</ha-button>
           <span class="spacer"></span>
           ${locked ? "" : `<ha-button size="s" appearance="plain" data-action="renameFolder">Rename or move</ha-button>`}
           ${locked ? "" : `<ha-button size="s" appearance="${this._confirmDelete && empty ? "filled" : "plain"}" variant="danger" data-action="deleteFolder">${this._confirmDelete && empty ? "Delete for good" : "Delete"}</ha-button>`}
@@ -2978,6 +3006,8 @@ class NotesVaultPanel extends HTMLElement {
           this._go({ folder: result.path });
         },
       });
+    } else if (action === "exportAll" || action === "exportFolder") {
+      exportNotes(this._hass, action === "exportAll" ? "" : this._folder);
     } else if (action === "renameFolder") {
       this._renameForm(this._folder, true);
     } else if (action === "deleteFolder") {

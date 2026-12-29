@@ -58,7 +58,7 @@ Notes Vault gives Home Assistant a notes vault, with a generated note for every 
   </tr>
 </table>
 
-- **A Notes panel** in the sidebar: the whole vault as a tree, with search, backlinks, and folders you can create, rename, move and delete. Move your own notes and folders with **Rename or move**, or drag them onto a folder with a mouse. Administrators only, since the vault can hold anything.
+- **A Notes panel** in the sidebar: the whole vault as a tree, with search, backlinks, and folders you can create, rename, move, [export](#exporting) and delete. Move your own notes and folders with **Rename or move**, or drag them onto a folder with a mouse. Administrators only, since the vault can hold anything.
 - **Notes where you need them:** in every entity's more-info dialog, on device and area pages, and in the automation, script and scene editors. Wikilinks open the entity, device, area or note they point at.
 - **An editor like Obsidian's.** Markdown renders as you write it, and the syntax shows only on the line you're editing. Type `[[` to link a note, an entity, a device or an area.
 - **Reading first.** Every note opens in a reading view, with **Edit** at the top. There are [two ways to write](#reading-and-editing).
@@ -103,6 +103,16 @@ The width button at the top of the panel switches between a normal, a wide and a
 In the reading view you can copy code blocks and table cells. Administrators can also tick tasks, and follow a link to a missing note to create it.
 
 The version of a note from before each edit session is kept in the vault's `.trash/` folder for 30 days. If you close a dialog with unsaved text, it is kept until you reload the page, and you're offered the chance to resume.
+
+### Exporting
+
+**Export** downloads a copy of your notes from the panel:
+
+- **On a note**, at the bottom: the note as a `.md` file, or a `.zip` if it has pictures or files attached.
+- **On a folder**: a `.zip` of everything in it, with all the folders below it.
+- **The download button at the top of the panel**: a `.zip` of the whole vault, generated notes included.
+
+Attached pictures and files are put in an `attachments` folder in the zip, where Obsidian finds them. Hidden folders, such as the trash, are left out, and so is the log of changes. Administrators only.
 
 ## For your AI assistant
 

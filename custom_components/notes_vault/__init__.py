@@ -22,6 +22,7 @@ from .const import (
     FRONTEND_URL,
     PANEL_URL,
 )
+from .export import NotesVaultExportView
 from .files import NotesVaultFileUploadView, NotesVaultFileView
 from .images import NotesVaultImageView, NotesVaultUploadView
 from .manager import NotesVault
@@ -56,6 +57,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     hass.http.register_view(NotesVaultImageView)
     hass.http.register_view(NotesVaultFileUploadView)
     hass.http.register_view(NotesVaultFileView)
+    hass.http.register_view(NotesVaultExportView)
     await hass.http.async_register_static_paths(
         [StaticPathConfig(FRONTEND_URL, str(FRONTEND_DIR), cache_headers=False)]
     )

@@ -108,6 +108,8 @@ TRASH_DAYS: Final = 30
 IMAGE_URL: Final = "/api/notes_vault/images"
 #: Where the UI uploads attached files to and downloads them from.
 FILE_URL: Final = "/api/notes_vault/files"
+#: Where the UI downloads a note, a folder or the whole vault from.
+EXPORT_URL: Final = "/api/notes_vault/export"
 #: Upper bound for one file, attached or synced. The UI has the same number.
 MAX_FILE: Final = 1024**3
 #: Room to leave on the disk, which Home Assistant needs to keep running.
