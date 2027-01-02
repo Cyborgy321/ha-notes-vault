@@ -64,6 +64,11 @@ FILE_FOLDER = ".files"
 #: A name `add_file` gives out. The longer hash tells one from a picture's name, so a
 #: picture can be attached as a file too.
 _FILE_NAME = re.compile(r"[a-z0-9-]{1,40}-[0-9a-f]{16}(?:\.[a-z0-9]{1,10})?")
+#: The same in a note, with the name it's shown under. In a table the `|` is escaped.
+_FILE_USE = re.compile(rf"({_FILE_NAME.pattern})(?:\\?\|([^\]\n]*))?")
+
+#: Where pictures and files go that no note uses. Nothing in it is deleted by itself.
+BIN_FOLDER = ".unused"
 
 #: What every write goes through on its way to its own name, in one rename.
 _TEMP_PREFIX, _TEMP_SUFFIX = ".~", ".tmp"
@@ -118,6 +123,19 @@ class FileInfo:
     mtime: float
     #: A link, which can lead out of the vault.
     is_link: bool = False
+
+
+@dataclass(slots=True)
+class Stored:
+    """A picture or file that was added to the vault."""
+
+    name: str
+    is_image: bool
+    size: int
+    #: When it was put in the bin, or None when it isn't in it.
+    binned: float | None
+    #: The notes using it, each with the name it gives the file, if any.
+    uses: dict[str, str]
 
 
 def safe_name(name: str) -> str:
@@ -678,6 +696,31 @@ class Vault:
 
     # -- Pictures and files --------------------------------------------------------
 
+    def _stored_file(self, folder: str, name: str) -> Path:
+        """Return where a picture or file is. One in the bin still works in a note."""
+        for place in (folder, BIN_FOLDER):
+            full = self.resolve(f"{place}/{name}")
+            if full.is_file():
+                return full
+        raise NotFoundError(name)
+
+    def put_back(self, name: str, now: float | None = None) -> bool:
+        """Take a picture or file out of the bin. Return whether it was in it."""
+        if not (is_image_name(name) or is_file_name(name)):
+            return False
+        source = self.resolve(f"{BIN_FOLDER}/{name}")
+        if not source.is_file():
+            return False
+        self._shift(source, IMAGE_FOLDER if is_image_name(name) else FILE_FOLDER, now)
+        return True
+
+    def _shift(self, source: Path, folder: str, now: float | None) -> None:
+        """Move a picture or file, and note the time. The name says what's in it."""
+        target = self.resolve(f"{folder}/{source.name}")
+        target.parent.mkdir(exist_ok=True)
+        source.replace(target)
+        os.utime(target, None if now is None else (now, now))
+
     def add_image(self, data: bytes, name: str = "") -> str | None:
         """Store a picture and return its name, or None if it isn't one.
 
@@ -691,16 +734,13 @@ class Vault:
         digest = hashlib.sha256(data).hexdigest()[:10]
         stored = f"{slug}-{digest}.{suffix}"
         path = f"{IMAGE_FOLDER}/{stored}"
-        if not self.exists(path):
+        if not self.put_back(stored) and not self.exists(path):
             self.write_bytes(path, data)
         return stored
 
     def image_file(self, name: str) -> Path:
         """Return where a stored picture is."""
-        full = self.resolve(f"{IMAGE_FOLDER}/{name}")
-        if not full.is_file():
-            raise NotFoundError(name)
-        return full
+        return self._stored_file(IMAGE_FOLDER, name)
 
     def add_file(self, incoming: Incoming, name: str = "") -> str:
         """Keep a file that came in, and return the name notes refer to it by.
@@ -712,7 +752,7 @@ class Vault:
             suffix = ""
         stored = f"{_slug(name) or 'file'}-{incoming.digest[:16]}{suffix}"
         path = f"{FILE_FOLDER}/{stored}"
-        if self.exists(path):
+        if self.put_back(stored) or self.exists(path):
             incoming.discard()
         else:
             self.place(incoming, path)
@@ -720,10 +760,9 @@ class Vault:
 
     def attached_file(self, name: str) -> Path:
         """Return where an attached file is."""
-        full = self.resolve(f"{FILE_FOLDER}/{name}")
-        if not is_file_name(name) or not full.is_file():
+        if not is_file_name(name):
             raise NotFoundError(name)
-        return full
+        return self._stored_file(FILE_FOLDER, name)
 
     def attachments(self, text: str) -> dict[str, Path]:
         """Return where the pictures and files a note uses are, by name."""
@@ -737,14 +776,72 @@ class Vault:
                     found[name] = where(name)
         return found
 
+    def _stored(self) -> Iterator[tuple[str, FileInfo, bool]]:
+        """Yield each picture and file: its name, where it is, and if that's the bin."""
+        for folder, is_ours in (
+            (IMAGE_FOLDER, is_image_name),
+            (FILE_FOLDER, is_file_name),
+            (BIN_FOLDER, lambda name: is_image_name(name) or is_file_name(name)),
+        ):
+            if not self.resolve(folder).is_dir():
+                continue
+            for entry in self.list_dir(folder):
+                name = PurePosixPath(entry.path).name
+                if not entry.is_dir and is_ours(name):
+                    yield name, entry, folder == BIN_FOLDER
+
+    def _uses(self) -> dict[str, dict[str, str]]:
+        """Return the notes using each picture and file, and the name they give it.
+
+        Notes in the trash don't count. A note that can't be read raises, rather than
+        passing for one without pictures.
+        """
+        found: dict[str, dict[str, str]] = {}
+        for path in self.iter_markdown():
+            text = self.read_text(path)
+            for name in _IMAGE_NAME.findall(text):
+                found.setdefault(name, {})[path] = ""
+            for name, label in _FILE_USE.findall(text):
+                notes = found.setdefault(name, {})
+                notes[path] = notes.get(path) or label.strip()
+        return found
+
+    def stored(self) -> list[Stored]:
+        """List every picture and file, in the bin or not."""
+        uses = self._uses()
+        found: dict[str, Stored] = {}
+        for name, entry, binned in self._stored():
+            # In both places when a sync app put one back. The bin comes last.
+            if name not in found:
+                found[name] = Stored(
+                    name,
+                    is_image_name(name),
+                    entry.size,
+                    entry.mtime if binned else None,
+                    uses.get(name, {}),
+                )
+        return list(found.values())
+
+    def delete_binned(self, names: list[str]) -> list[str]:
+        """Delete these from the bin for good, and return which ones went.
+
+        One that a note uses again by now stays.
+        """
+        uses = self._uses()
+        binned = {name: entry for name, entry, binned in self._stored() if binned}
+        gone = [name for name in dict.fromkeys(names) if name in binned]
+        gone = [name for name in gone if name not in uses]
+        for name in gone:
+            self.resolve(binned[name].path).unlink(missing_ok=True)
+        return gone
+
     def prune_unused(
         self, unused: dict[str, float], max_age: float, now: float | None = None
     ) -> dict[str, float]:
-        """Delete pictures and files no note has used for `max_age` seconds.
+        """Put pictures and files no note has used for `max_age` seconds in the bin.
 
-        `unused` is when each was first seen unused, as the last call returned it.
-        Notes in the trash don't count. A note that can't be read raises, rather than
-        passing for one without pictures.
+        `unused` is when each was first seen unused, as the last call returned it. One
+        in the bin that a note uses again is put back.
         """
         for left in self.root.glob(f"{_TEMP_PREFIX}*{_TEMP_SUFFIX}"):
             # An upload cut off by a crash or a power cut.
@@ -753,25 +850,19 @@ class Vault:
                     left.unlink()
         now = time.time() if now is None else now
         found: dict[str, FileInfo] = {}
-        for folder, is_ours in (
-            (IMAGE_FOLDER, is_image_name),
-            (FILE_FOLDER, is_file_name),
-        ):
-            if not self.resolve(folder).is_dir():
-                continue
-            for entry in self.list_dir(folder):
-                name = PurePosixPath(entry.path).name
-                if not entry.is_dir and is_ours(name):
-                    found[name] = entry
-        if not found:
+        binned: set[str] = set()
+        for name, entry, in_bin in self._stored():
+            if in_bin:
+                binned.add(name)
+            else:
+                found[name] = entry
+        if not found and not binned:
             return {}
-        names = set(found)
-        for path in self.iter_markdown():
-            text = self.read_text(path)
-            names.difference_update(_IMAGE_NAME.findall(text))
-            names.difference_update(_FILE_NAME.findall(text))
+        uses = self._uses()
+        for name in binned & uses.keys():
+            self.put_back(name, now)
         kept: dict[str, float] = {}
-        for name in names:
+        for name in found.keys() - uses.keys():
             since = unused.get(name)
             if now < found[name].mtime:
                 # The clock is behind, as on a Raspberry Pi that just started. Its
@@ -782,7 +873,7 @@ class Vault:
             # A clock that was ahead must not keep a picture around for good.
             since = now if since is None else min(since, now)
             if now - since >= max_age:
-                self.resolve(found[name].path).unlink()
+                self._shift(self.resolve(found[name].path), BIN_FOLDER, now)
             else:
                 kept[name] = since
         return kept

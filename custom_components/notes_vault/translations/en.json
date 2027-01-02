@@ -190,7 +190,7 @@
     },
     "add_image": {
       "name": "Add picture",
-      "description": "Stores a picture in the vault, from a web address or from Base64 data, and returns the link that shows it in a note. A picture no note uses is deleted after 5 days.",
+      "description": "Stores a picture in the vault, from a web address or from Base64 data, and returns the link that shows it in a note. A picture no note uses goes to the recycle bin after 5 days.",
       "fields": {
         "url": {
           "name": "Web address",

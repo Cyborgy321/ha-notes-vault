@@ -2497,6 +2497,312 @@ if (!customElements.get("notes-vault-note")) {
   customElements.define("notes-vault-note", NotesVaultNote);
 }
 
+/* -- Pictures and files ------------------------------------------------------------ */
+
+const MEDIA_STYLE = `
+  :host { display: block; }
+  .tabs { display: flex; border-bottom: 1px solid var(--divider-color); overflow-x: auto; }
+  .tabs button {
+    flex: none; min-height: 48px; padding: 0 16px; border: none; border-bottom: 2px solid transparent; background: none;
+    font: inherit; color: var(--secondary-text-color); cursor: pointer;
+  }
+  .tabs button[aria-selected=true] { color: var(--primary-color); border-color: var(--primary-color); }
+  button:focus-visible, a:focus-visible { outline: 2px solid var(--primary-color); outline-offset: -2px; }
+  .tools { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; margin: 12px 0; }
+  .tools ha-input-search { flex: 1 1 200px; }
+  .tools label { display: flex; align-items: center; gap: 8px; min-height: 40px; cursor: pointer; }
+  .tools input { width: 18px; height: 18px; margin: 0; accent-color: var(--primary-color); }
+  [hidden] { display: none !important; }
+  .about { margin: 12px 0; color: var(--secondary-text-color); }
+  .items { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(220px, 100%), 1fr)); gap: 12px; }
+  .item {
+    display: flex; flex-direction: column; min-width: 0; overflow: hidden; border: 1px solid var(--divider-color);
+    border-radius: var(--ha-card-border-radius, 12px); background: var(--card-background-color);
+  }
+  .thumb {
+    display: flex; align-items: center; justify-content: center; height: 160px; padding: 0; border: none; cursor: pointer;
+    background: var(--secondary-background-color); color: var(--secondary-text-color); font: inherit;
+  }
+  .thumb img { width: 100%; height: 100%; object-fit: contain; }
+  .thumb.file { height: 88px; }
+  .thumb ha-icon { --mdc-icon-size: 40px; }
+  .text { display: flex; flex-direction: column; gap: 4px; padding: 12px; overflow-wrap: anywhere; }
+  .name { font-weight: 500; }
+  .sub { color: var(--secondary-text-color); font-size: var(--ha-font-size-s, 12px); }
+  .text a { display: flex; align-items: flex-start; gap: 6px; padding: 4px 0; color: var(--primary-color); text-decoration: none; }
+  .text a:hover { text-decoration: underline; }
+  .text a ha-icon { flex: none; --mdc-icon-size: 18px; }
+  @media (pointer: coarse) { .text a { padding: 10px 0; } ha-button { --ha-button-height: 40px; } }
+  .actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: auto; padding: 0 8px 8px; }
+  .empty { padding: 32px 16px; text-align: center; color: var(--secondary-text-color); }
+  dialog { width: 100vw; height: 100vh; max-width: none; max-height: none; box-sizing: border-box; padding: 0; border: none; background: rgba(0, 0, 0, 0.9); }
+  dialog img { width: 100%; height: 100%; object-fit: contain; }
+  dialog button {
+    position: absolute; top: calc(8px + var(--safe-area-inset-top, 0px)); right: calc(8px + var(--safe-area-inset-right, 0px));
+    min-height: 44px; padding: 0 16px; border: none; border-radius: 22px; background: #fff; color: #000; font: inherit; cursor: pointer;
+  }
+`;
+
+const MEDIA_TABS = { pictures: "Pictures", files: "Files", bin: "Recycle bin" };
+
+/** Every picture and file in the vault, the notes they're in, and the bin. */
+class NotesVaultMedia extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._tab = "pictures";
+    this._query = "";
+    this._unused = false;
+    /** The name about to be deleted, or `*` for the whole bin: it takes a second click. */
+    this._confirm = null;
+    this._busy = false;
+    // A signed address and a whole picture each, so only for what's in sight.
+    this._seen = new IntersectionObserver(
+      (entries) => {
+        for (const { isIntersecting, target } of entries) {
+          if (!isIntersecting) continue;
+          this._seen.unobserve(target);
+          this._loadPicture(target);
+        }
+      },
+      { rootMargin: "200px" },
+    );
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    const search = this.shadowRoot.querySelector("ha-input-search");
+    if (search) search.hass = hass;
+  }
+
+  connectedCallback() {
+    this.shadowRoot.innerHTML = `
+      <style>${MEDIA_STYLE}</style>
+      <div class="tabs" role="tablist"></div>
+      <div class="tools">
+        <ha-input-search appearance="outlined" placeholder="Search names and notes" with-clear></ha-input-search>
+        <label><input type="checkbox"> Only unused</label>
+      </div>
+      <div class="body"></div>
+      <dialog aria-label="Picture"></dialog>`;
+    const search = this.shadowRoot.querySelector("ha-input-search");
+    search.addEventListener("input", (ev) => {
+      this._query = ev.target.value ?? search.value ?? "";
+      this._confirm = null;
+      this._render();
+    });
+    const unused = this.shadowRoot.querySelector("input");
+    unused.checked = this._unused;
+    unused.addEventListener("change", () => {
+      this._unused = unused.checked;
+      this._render();
+    });
+    this.shadowRoot.addEventListener("click", this._onClick);
+    this._render();
+    this._load();
+  }
+
+  disconnectedCallback() {
+    this._seen.disconnect();
+    this.shadowRoot.removeEventListener("click", this._onClick);
+  }
+
+  async _load() {
+    try {
+      this._items = (await this._hass.callWS({ type: "notes_vault/attachments" })).attachments;
+      this._error = null;
+    } catch (err) {
+      this._error =
+        err.code === "unknown_command"
+          ? "Notes Vault was updated. Restart Home Assistant to use this page."
+          : err.message || String(err);
+    }
+    this._render();
+  }
+
+  _in(tab) {
+    return (this._items || []).filter((i) => (i.binned != null ? "bin" : i.image ? "pictures" : "files") === tab);
+  }
+
+  _render() {
+    const { shadowRoot: root, _tab: tab } = this;
+    const keep = root.activeElement?.dataset.key;
+    root.querySelector(".tabs").innerHTML = Object.entries(MEDIA_TABS)
+      .map(
+        ([key, label]) =>
+          `<button type="button" role="tab" aria-selected="${key === tab}" data-tab="${key}" data-key="tab ${key}">${label}${this._items ? ` (${this._in(key).length})` : ""}</button>`,
+      )
+      .join("");
+    root.querySelector(".tools label").hidden = tab === "bin";
+    const body = root.querySelector(".body");
+    this._seen.disconnect();
+    if (this._error) {
+      body.innerHTML = `<ha-alert alert-type="error">${escapeHtml(this._error)}</ha-alert>`;
+      return;
+    }
+    if (!this._items) {
+      body.innerHTML = `<div class="empty">Loading…</div>`;
+      return;
+    }
+    const all = this._in(tab);
+    const words = this._query.toLowerCase().split(/\s+/).filter(Boolean);
+    const shown = all
+      .filter((i) => {
+        if (tab !== "bin" && this._unused && i.notes.length) return false;
+        const text = [i.name, i.label, ...i.notes.flatMap((n) => [n.path, n.name])].join("\n").toLowerCase();
+        return words.every((w) => text.includes(w));
+      })
+      .sort((a, b) => (tab === "bin" && b.binned - a.binned) || this._title(a).localeCompare(this._title(b)));
+    const size = formatSize(all.reduce((sum, i) => sum + i.size, 0));
+    const about =
+      tab === "bin"
+        ? `Pictures and files that were in no note for 5 days. They stay here until you restore or delete them. ${all.length ? `Using ${size}.` : ""}`
+        : all.length
+          ? `Using ${size}.`
+          : "";
+    const none = all.length
+      ? "Nothing matches."
+      : { pictures: "There are no pictures yet.", files: "There are no files yet.", bin: "The recycle bin is empty." }[tab];
+    body.innerHTML = `
+      ${about ? `<div class="about">${about}</div>` : ""}
+      ${tab === "bin" && all.length ? `<div class="tools">${this._deleteButton("*", "Empty bin", `Delete all ${all.length} for good`)}</div>` : ""}
+      ${shown.length ? `<div class="items">${shown.map((i) => this._item(i)).join("")}</div>` : `<div class="empty">${none}</div>`}`;
+    for (const thumb of body.querySelectorAll(".thumb:not(.file)")) this._seen.observe(thumb);
+    if (!keep) return;
+    const again = [...root.querySelectorAll("[data-key]")].find((el) => el.dataset.key === keep);
+    // Home Assistant's buttons have nothing to focus until they've drawn themselves.
+    Promise.resolve(again?.updateComplete).then(() => again?.isConnected && again.focus());
+  }
+
+  _title(item) {
+    return item.label || item.name;
+  }
+
+  _deleteButton(name, label, sure) {
+    const asked = this._confirm === name;
+    return `<ha-button size="s" variant="danger" appearance="${asked ? "filled" : "plain"}" data-delete="${name}" data-key="delete ${name}"${this._busy ? " disabled" : ""}>${asked ? sure : label}</ha-button>`;
+  }
+
+  _item(item) {
+    const title = escapeHtml(this._title(item));
+    const days = Math.ceil(item.days_left);
+    const where = item.notes.length
+      ? item.notes
+          .map(
+            ({ path, name }) =>
+              `<a href="${escapeHtml(panelHref(path))}" data-note="${escapeHtml(path)}" title="${escapeHtml(path)}"><ha-icon icon="mdi:file-document-outline"></ha-icon><span>${escapeHtml(name || path.replace(/\.md$/, ""))}</span></a>`,
+          )
+          .join("")
+      : `<span class="sub">Not in any note</span>`;
+    const when =
+      item.binned != null
+        ? `<span class="sub">In the bin since ${escapeHtml(formatTime(this._hass, item.binned * 1000))}</span>`
+        : item.days_left != null
+          ? `<span class="sub">${days ? `Goes to the bin in ${days} ${days === 1 ? "day" : "days"}` : "Goes to the bin soon"}</span>`
+          : "";
+    return `
+      <div class="item" data-name="${item.name}">
+        ${
+          item.image
+            ? `<button type="button" class="thumb" data-show="${item.name}" data-key="show ${item.name}" aria-label="Show ${title}"></button>`
+            : `<button type="button" class="thumb file" data-get="${item.name}" data-key="get ${item.name}" aria-label="Download ${title}" title="Download"><ha-icon icon="mdi:file-download-outline"></ha-icon></button>`
+        }
+        <div class="text">
+          <span class="name">${title}</span>
+          <span class="sub">${formatSize(item.size)}</span>
+          ${where}${when}
+        </div>
+        ${
+          item.binned != null
+            ? `<div class="actions"><ha-button size="s" appearance="plain" data-restore="${item.name}" data-key="restore ${item.name}"${this._busy ? " disabled" : ""}>Restore</ha-button>${this._deleteButton(item.name, "Delete", "Delete for good")}</div>`
+            : ""
+        }
+      </div>`;
+  }
+
+  async _loadPicture(thumb) {
+    const img = document.createElement("img");
+    img.alt = "";
+    img.decoding = "async";
+    img.onerror = () => {
+      thumb.textContent = "Can't be shown";
+    };
+    try {
+      img.src = await pictureUrl(this._hass, thumb.dataset.show);
+      thumb.replaceChildren(img);
+    } catch (err) {
+      img.onerror();
+    }
+  }
+
+  async _show(name) {
+    const dialog = this.shadowRoot.querySelector("dialog");
+    try {
+      const url = await pictureUrl(this._hass, name);
+      dialog.innerHTML = `<img alt=""><button type="button">Close</button>`;
+      dialog.querySelector("img").src = url;
+      dialog.showModal();
+    } catch (err) {
+      toast(`The picture could not be shown: ${err.message || err}`);
+    }
+  }
+
+  _onClick = (ev) => {
+    const el = ev.composedPath().find((e) => e instanceof Node && this.shadowRoot.contains(e) && (e.localName === "dialog" || Object.keys(e.dataset || {}).some((k) => k !== "key" && k !== "name")));
+    if (!el) return;
+    if (el.localName === "dialog") {
+      el.close();
+      return;
+    }
+    const { tab, show, get, note, restore, delete: remove } = el.dataset;
+    const asked = this._confirm;
+    this._confirm = null;
+    if (tab) {
+      this._tab = tab;
+      this._render();
+    } else if (note) {
+      // A new tab is the browser's to open.
+      if (ev.ctrlKey || ev.metaKey || ev.shiftKey) return;
+      ev.preventDefault();
+      this.dispatchEvent(new CustomEvent("notes-vault-open", { bubbles: true, composed: true, detail: { path: note } }));
+    } else if (show) {
+      this._show(show);
+    } else if (get) {
+      downloadFile(this._hass, get, this._title(this._items.find((i) => i.name === get)));
+    } else if (this._busy) {
+      return;
+    } else if (restore) {
+      this._change("restore", [restore]);
+    } else if (remove && asked === remove) {
+      this._change("delete", remove === "*" ? this._in("bin").map((i) => i.name) : [remove]);
+    } else if (remove) {
+      this._confirm = remove;
+      this._render();
+    }
+  };
+
+  async _change(what, names) {
+    this._busy = true;
+    this._render();
+    try {
+      const done = await this._hass.callWS({ type: `notes_vault/attachments/${what}`, names });
+      const n = done.names.length;
+      for (const name of done.names) fileSizes.delete(name);
+      const count = n === 1 ? "1 item" : `${n} items`;
+      if (what === "restore") toast(n ? "Restored. Add it to a note within 5 days to keep it out of the bin." : "It's no longer in the bin.");
+      else toast(n === names.length ? `Deleted ${count}.` : `Deleted ${count}. The rest is in use or already gone.`);
+    } catch (err) {
+      toast(`That didn't work: ${err.message || err}`);
+    }
+    this._busy = false;
+    await this._load();
+  }
+}
+
+if (!customElements.get("notes-vault-media")) {
+  customElements.define("notes-vault-media", NotesVaultMedia);
+}
+
 /* -- Notes panel ------------------------------------------------------------------ */
 
 const PANEL_STYLE = `
@@ -2527,6 +2833,7 @@ const PANEL_STYLE = `
   .main > * { max-width: 900px; margin: 0 auto; }
   :host([width="wide"]) .main > notes-vault-note { max-width: 1400px; }
   :host([width="full"]) .main > notes-vault-note { max-width: none; }
+  .main > notes-vault-media { max-width: none; }
   /* A small screen is all note already. */
   :host([narrow]) .width { display: none; }
   :host([narrow]) .sidebar { width: 100%; border-right: none; }
@@ -2574,7 +2881,7 @@ const TWO_PANES = 720;
 
 /**
  * The Notes panel: the vault as a tree on the left, the note or folder on the right.
- * `?path=` opens a note, `?folder=` a folder.
+ * `?path=` opens a note, `?folder=` a folder, `?view=files` the pictures and files.
  */
 class NotesVaultPanel extends HTMLElement {
   constructor() {
@@ -2606,7 +2913,7 @@ class NotesVaultPanel extends HTMLElement {
     const first = !this._hass;
     this._hass = hass;
     if (first) this._init();
-    for (const el of this.shadowRoot.querySelectorAll("ha-menu-button, notes-vault-note, ha-form")) el.hass = hass;
+    for (const el of this.shadowRoot.querySelectorAll("ha-menu-button, notes-vault-note, notes-vault-media, ha-form")) el.hass = hass;
   }
 
   get hass() {
@@ -2651,6 +2958,9 @@ class NotesVaultPanel extends HTMLElement {
         <div slot="title">Notes</div>
         <ha-icon-button slot="actionItems" class="width" data-action="width">
           <ha-icon icon="mdi:arrow-expand-horizontal"></ha-icon>
+        </ha-icon-button>
+        <ha-icon-button slot="actionItems" label="Pictures and files" data-action="media">
+          <ha-icon icon="mdi:image-multiple-outline"></ha-icon>
         </ha-icon-button>
         <ha-icon-button slot="actionItems" label="Export all notes" data-action="exportAll">
           <ha-icon icon="mdi:download-outline"></ha-icon>
@@ -2706,29 +3016,31 @@ class NotesVaultPanel extends HTMLElement {
 
   _selection() {
     const params = new URLSearchParams(location.search);
-    return { path: params.get("path"), folder: params.get("folder") };
+    return { path: params.get("path"), folder: params.get("folder"), media: params.get("view") === "files" };
   }
 
   _syncFromUrl() {
     if (!location.pathname.startsWith(PANEL_PATH)) return;
-    const { path, folder } = this._selection();
-    if (path !== (this._path ?? null) || folder !== (this._folder ?? null) || this._form) {
-      this._show({ path, folder });
+    const { path, folder, media } = this._selection();
+    if (path !== (this._path ?? null) || folder !== (this._folder ?? null) || media !== !!this._media || this._form) {
+      this._show({ path, folder, media });
     }
   }
 
   /** Open a note or a folder, and put it in the URL. */
-  _go({ path = null, folder = null }) {
+  _go({ path = null, folder = null, media = false }) {
     let url = PANEL_PATH;
     if (path) url = panelHref(path);
     else if (folder) url = `${PANEL_PATH}?folder=${encodeURIComponent(folder)}`;
+    else if (media) url = `${PANEL_PATH}?view=files`;
     history.pushState(null, "", url);
-    this._show({ path, folder });
+    this._show({ path, folder, media });
   }
 
-  _show({ path, folder }) {
+  _show({ path, folder, media }) {
     this._path = path || null;
     this._folder = path ? null : folder || null;
+    this._media = !path && !folder && !!media;
     this._form = null;
     this._confirmDelete = false;
     // Reveal the selection in the tree: open its parents, not the folder itself,
@@ -2747,7 +3059,7 @@ class NotesVaultPanel extends HTMLElement {
     const nav = this.shadowRoot.querySelector(".nav");
     if (!nav) return;
     this.shadowRoot.querySelector("ha-top-app-bar-fixed").narrow = !!this._narrow;
-    const showBack = onePane && (this._path || this._folder || this._form);
+    const showBack = onePane && (this._path || this._folder || this._media || this._form);
     nav.innerHTML = showBack
       ? `<ha-icon-button label="Back" data-action="back"><ha-icon icon="mdi:arrow-left"></ha-icon></ha-icon-button>`
       : `<ha-menu-button></ha-menu-button>`;
@@ -2802,6 +3114,13 @@ class NotesVaultPanel extends HTMLElement {
     }
     if (this._folder) {
       this._renderFolder(main);
+      return;
+    }
+    if (this._media) {
+      if (main.querySelector("notes-vault-media")) return;
+      const media = document.createElement("notes-vault-media");
+      media.hass = this._hass;
+      main.replaceChildren(media);
       return;
     }
     if (!this._path) {
@@ -3006,6 +3325,8 @@ class NotesVaultPanel extends HTMLElement {
           this._go({ folder: result.path });
         },
       });
+    } else if (action === "media") {
+      this._go({ media: true });
     } else if (action === "exportAll" || action === "exportFolder") {
       exportNotes(this._hass, action === "exportAll" ? "" : this._folder);
     } else if (action === "renameFolder") {

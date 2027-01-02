@@ -39,7 +39,6 @@ from .vault import (
     IMAGE_TYPES,
     MARKDOWN_SUFFIX,
     ConflictError,
-    FileInfo,
     InvalidPathError,
     NotFoundError,
     is_file_name,
@@ -423,14 +422,13 @@ def _async_setup_image_services(hass: HomeAssistant) -> None:
         manager = _manager(hass)
         name = _image_name(call.data[ATTR_NAME])
 
-        def _stat() -> FileInfo:
-            manager.vault.image_file(name)
-            return manager.vault.stat(f"{IMAGE_FOLDER}/{name}")
+        def _size() -> int:
+            return manager.vault.image_file(name).stat().st_size
 
         if not is_image_name(name):
             raise _not_found(name)
         try:
-            info = await hass.async_add_executor_job(_stat)
+            size = await hass.async_add_executor_job(_size)
         except (InvalidPathError, NotFoundError) as err:
             raise _not_found(name) from err
         path = async_sign_path(
@@ -446,7 +444,7 @@ def _async_setup_image_services(hass: HomeAssistant) -> None:
             "path": path,
             "expires_in": IMAGE_LINK_SECONDS,
             "content_type": IMAGE_TYPES[name.rsplit(".", 1)[-1]],
-            "size": info.size,
+            "size": size,
         }
 
     for name, func, schema in (

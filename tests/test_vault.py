@@ -11,6 +11,7 @@ from unittest.mock import patch
 import pytest
 
 from custom_components.notes_vault.vault import (
+    BIN_FOLDER,
     IMAGE_FOLDER,
     ConflictError,
     InvalidPathError,
@@ -251,6 +252,45 @@ def test_prune_unused(vault: Vault) -> None:
     assert unused == {loose: 1100}
     left = {e.path.rsplit("/", 1)[-1] for e in vault.list_dir(IMAGE_FOLDER)}
     assert left == {used, loose, "mine.png"}
+    assert [e.path for e in vault.list_dir(BIN_FOLDER)] == [f"{BIN_FOLDER}/{trashed}"]
+
+
+def test_bin(vault: Vault) -> None:
+    """What's in the bin stays there, works in a note, and goes back once used."""
+    name = vault.add_image(PNG, "x.png")
+    os.utime(vault.image_file(name), (500, 500))
+    home, binned = (vault.root / f / name for f in (IMAGE_FOLDER, BIN_FOLDER))
+    assert vault.prune_unused({name: 600}, 100, now=1000) == {}
+    assert binned.exists() and not home.exists()
+    assert vault.prune_unused({}, 100, now=10**9) == {}
+    assert vault.image_file(name) == binned
+    assert vault.stored()[0].binned == 1000
+
+    # Used again: it can't be deleted any more, and the next look puts it back.
+    vault.write_text("Note.md", f"![[{name}]]")
+    assert vault.delete_binned([name]) == []
+    assert vault.prune_unused({}, 100, now=2000) == {}
+    assert home.exists() and not binned.exists()
+
+    # Out of use again, and its days start over.
+    vault.delete("Note.md")
+    assert vault.prune_unused({}, 100, now=3000) == {name: 3000}
+    assert vault.prune_unused({name: 3000}, 100, now=3100) == {}
+    # Added again: the same picture, not a second one.
+    assert vault.add_image(PNG, "x.png") == name
+    assert home.exists() and not binned.exists()
+
+
+def test_bin_only_takes_its_own(vault: Vault) -> None:
+    """Names lead nowhere else, and only what's in the bin is deleted."""
+    name = vault.add_image(PNG, "x.png")
+    vault.write_text("Note.md", "text")
+    vault.write_bytes(f"{BIN_FOLDER}/mine.png", PNG)
+    for bad in (name, "../Note.md", "mine.png", "", "gone-0123456789.png"):
+        assert vault.delete_binned([bad]) == []
+        assert not vault.put_back(bad)
+    assert vault.image_file(name).exists()
+    assert vault.exists("Note.md") and vault.exists(f"{BIN_FOLDER}/mine.png")
 
 
 def test_prune_unused_with_a_wrong_clock(vault: Vault) -> None:

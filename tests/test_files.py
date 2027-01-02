@@ -206,6 +206,8 @@ async def test_unused_file_goes_after_five_days(
     assert _files(vault_dir) == sorted([used, as_file])
     assert loose not in _files(vault_dir)
     assert not list((vault_dir / ".images").iterdir())
+    binned = sorted(p.name for p in (vault_dir / ".unused").iterdir())
+    assert binned == sorted([loose, picture])
 
 
 async def test_leftovers_of_a_crash_go(

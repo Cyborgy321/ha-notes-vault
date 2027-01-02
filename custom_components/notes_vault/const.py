@@ -114,7 +114,7 @@ EXPORT_URL: Final = "/api/notes_vault/export"
 MAX_FILE: Final = 1024**3
 #: Room to leave on the disk, which Home Assistant needs to keep running.
 KEEP_FREE: Final = 512 * 1024**2
-#: Days a picture or file no note uses is kept, in case it's put back.
+#: Days a picture or file no note uses stays where it is before it goes to the bin.
 IMAGE_DAYS: Final = 5
 #: Seconds between looks for pictures and files no note uses.
 IMAGE_CHECK_INTERVAL: Final = 6 * 3600

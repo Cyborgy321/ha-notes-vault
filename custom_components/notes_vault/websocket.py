@@ -96,6 +96,9 @@ def async_setup_websocket(hass: HomeAssistant) -> None:
         ws_mkdir,
         ws_move,
         ws_file,
+        ws_attachments,
+        ws_restore_attachments,
+        ws_delete_attachments,
         ws_history,
         ws_version,
     ):
@@ -271,6 +274,47 @@ async def ws_move(hass, connection, msg, manager: NotesVault) -> dict[str, Any]:
 async def ws_file(hass, connection, msg, manager: NotesVault) -> dict[str, Any]:
     """Return the size of an attached file, or null if it's gone."""
     return {"size": await manager.async_file_size(msg["name"])}
+
+
+@websocket_api.websocket_command({vol.Required("type"): "notes_vault/attachments"})
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_manager
+async def ws_attachments(hass, connection, msg, manager: NotesVault) -> dict[str, Any]:
+    """List every picture and file, in the bin or not."""
+    return {"attachments": await manager.async_attachments()}
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "notes_vault/attachments/restore",
+        vol.Required("names"): [str],
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_manager
+async def ws_restore_attachments(
+    hass, connection, msg, manager: NotesVault
+) -> dict[str, Any]:
+    """Take pictures and files out of the bin."""
+    return {"names": await manager.async_restore_attachments(msg["names"])}
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "notes_vault/attachments/delete",
+        vol.Required("names"): [str],
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_manager
+async def ws_delete_attachments(
+    hass, connection, msg, manager: NotesVault
+) -> dict[str, Any]:
+    """Delete pictures and files in the bin for good."""
+    return {"names": await manager.async_delete_attachments(msg["names"])}
 
 
 def _path(manager: NotesVault, msg: dict[str, Any]) -> str | None:

@@ -95,7 +95,7 @@ async def test_what_is_refused(
 async def test_unused_picture_goes_after_five_days(
     hass: HomeAssistant, manager: NotesVault, vault_dir: Path, days: float, kept: bool
 ) -> None:
-    """A picture is deleted once no note has used it for five days."""
+    """A picture goes to the bin once no note has used it for five days."""
     used = await manager.async_add_image(PNG, "used.png")
     loose = await manager.async_add_image(PNG + b"2", "loose.png")
     await manager.async_set_file("Notes/Fuses.md", f"![[{used}]]")
@@ -105,6 +105,7 @@ async def test_unused_picture_goes_after_five_days(
     with patch(CLOCK, return_value=now + days * DAY):
         await manager.async_prune_images()
     assert _images(vault_dir) == sorted([used, loose] if kept else [used])
+    assert (vault_dir / ".unused" / loose).exists() is not kept
 
 
 async def test_adding_a_picture_again_starts_its_days_over(

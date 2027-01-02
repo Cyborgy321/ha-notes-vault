@@ -12,6 +12,7 @@ import asyncio
 import hashlib
 import logging
 import re
+import time
 from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -1839,7 +1840,7 @@ class NotesVault:
             await self._images_store.async_save(unused)
 
     async def async_prune_images(self, _now: datetime | None = None) -> None:
-        """Delete the pictures and files no note has used for a while."""
+        """Put the pictures and files no note has used for a while in the bin."""
         async with self.lock:
             before = await self._images_store.async_load() or {}
             try:
@@ -1854,6 +1855,58 @@ class NotesVault:
                 return
             if after != before:
                 await self._images_store.async_save(after)
+
+    async def async_attachments(self) -> list[dict[str, Any]]:
+        """List every picture and file, the notes they're in, and what's in the bin."""
+        async with self.lock:
+            unused = await self._images_store.async_load() or {}
+            stored = await self._async_attachment_job(self.vault.stored)
+        names = self._display_names()
+        now = time.time()
+        found = []
+        for item in stored:
+            days_left = None
+            if item.binned is None and not item.uses:
+                waited = max(0, now - unused.get(item.name, now))
+                days_left = max(0, IMAGE_DAYS - waited / 86400)
+            found.append(
+                {
+                    "name": item.name,
+                    "label": next(filter(None, item.uses.values()), None),
+                    "image": item.is_image,
+                    "size": item.size,
+                    "binned": item.binned,
+                    "days_left": days_left,
+                    "notes": [
+                        {"path": path, "name": names.get(path)}
+                        for path in sorted(item.uses)
+                    ],
+                }
+            )
+        return found
+
+    async def async_restore_attachments(self, names: list[str]) -> list[str]:
+        """Take pictures and files out of the bin, and return which ones."""
+        restored = []
+        async with self.lock:
+            for name in names:
+                if await self._async_attachment_job(self.vault.put_back, name):
+                    await self._async_start_over(name)
+                    restored.append(name)
+        return restored
+
+    async def async_delete_attachments(self, names: list[str]) -> list[str]:
+        """Delete pictures and files in the bin for good, and return which ones."""
+        async with self.lock:
+            return await self._async_attachment_job(self.vault.delete_binned, names)
+
+    async def _async_attachment_job[*Ts, T](
+        self, func: Callable[[*Ts], T], *args: *Ts
+    ) -> T:
+        try:
+            return await self.hass.async_add_executor_job(func, *args)
+        except OSError as err:
+            raise VaultError(f"The vault can't be read or changed: {err}") from err
 
     async def async_tree(self) -> dict[str, Any]:
         """List every note and folder in the vault.

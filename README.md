@@ -86,9 +86,9 @@ The editor has two modes, remembered per browser:
 - **Formatted:** a live preview with a toolbar, and Ctrl/Cmd+B, I and K. Tables stay drawn as tables: click a cell to edit it, move on with Tab and Enter, and add or remove rows and columns below the table.
 - **Markdown:** the plain source.
 
-**Pictures** can be pasted, dropped in, or picked with the toolbar, in the text or in a table cell. They're stored in the vault's hidden `.images/` folder and written as `![[name.png]]`; `![[name.png|300]]` sets a width. In Formatted mode, click a picture to select it: drag its corner to resize it, or drag the picture to another line or table cell. The toolbar then has buttons for its size, moving it up or down, and deleting it. A picture no note has used for 5 days is deleted, and old versions in the trash don't count. Obsidian doesn't see hidden folders, so these pictures only show in Home Assistant.
+**Pictures** can be pasted, dropped in, or picked with the toolbar, in the text or in a table cell. They're stored in the vault's hidden `.images/` folder and written as `![[name.png]]`; `![[name.png|300]]` sets a width. In Formatted mode, click a picture to select it: drag its corner to resize it, or drag the picture to another line or table cell. The toolbar then has buttons for its size, moving it up or down, and deleting it. A picture no note has used for 5 days goes to the recycle bin, and old versions in the trash don't count. Obsidian doesn't see hidden folders, so these pictures only show in Home Assistant.
 
-**Files** of any kind, up to 1 GB each, attach the same way: drop or paste them, or use the paperclip in the toolbar. The note shows a box with the name and size, and clicking it downloads the file. They're stored in the vault's hidden `.files/` folder and written as `![[name.pdf|Boiler manual.pdf]]`, where the part after the `|` is the name shown and downloaded. In Formatted mode, Backspace after a box takes it out of the note, and a file no note has used for 5 days is deleted. A picture added with the paperclip is attached as a file instead of shown.
+**Files** of any kind, up to 1 GB each, attach the same way: drop or paste them, or use the paperclip in the toolbar. The note shows a box with the name and size, and clicking it downloads the file. They're stored in the vault's hidden `.files/` folder and written as `![[name.pdf|Boiler manual.pdf]]`, where the part after the `|` is the name shown and downloaded. In Formatted mode, Backspace after a box takes it out of the note, and a file no note has used for 5 days goes to the recycle bin. A picture added with the paperclip is attached as a file instead of shown.
 
 - Only administrators can attach files. Anyone who can sign in to Home Assistant can download one if they have its link, so don't attach anything secret.
 - Files are part of every Home Assistant backup, so large ones make backups larger.
@@ -104,6 +104,12 @@ In the reading view you can copy code blocks and table cells. Administrators can
 
 The version of a note from before each edit session is kept in the vault's `.trash/` folder for 30 days. If you close a dialog with unsaved text, it is kept until you reload the page, and you're offered the chance to resume.
 
+### Pictures and files
+
+The picture button at the top of the Notes panel lists every picture and attached file in the vault, with its name, its size and the notes it's in. Click a picture to see it whole, a file to download it, or a note to open it. **Only unused** leaves the ones no note uses, and says how long they have left.
+
+After 5 days without a note they go to the **Recycle bin** tab, which is the vault's hidden `.unused/` folder. Nothing there is deleted until you do it. **Restore** puts one back, for another 5 days or for as long as a note uses it. One that a note uses again still shows, and is put back by itself. Pictures have the name they were stored under; files have the name the note gives them, or else the stored one. Administrators only.
+
 ### Exporting
 
 **Export** downloads a copy of your notes from the panel:
@@ -112,7 +118,7 @@ The version of a note from before each edit session is kept in the vault's `.tra
 - **On a folder**: a `.zip` of everything in it, with all the folders below it.
 - **The download button at the top of the panel**: a `.zip` of the whole vault, generated notes included.
 
-Attached pictures and files are put in an `attachments` folder in the zip, where Obsidian finds them. Hidden folders, such as the trash, are left out, and so is the log of changes. Administrators only.
+Attached pictures and files are put in an `attachments` folder in the zip, where Obsidian finds them. Hidden folders, such as the trash and the recycle bin, are left out, and so is the log of changes. Administrators only.
 
 ## For your AI assistant
 
@@ -200,7 +206,7 @@ Bulb is an E27, 2700K. Replaced 2026-01-10.
 Every change to a note is recorded in a Git repository on your Home Assistant, whoever made it: you, an assistant, Obsidian, or Home Assistant itself. It's never sent anywhere.
 
 - A change is in the log within about a minute, and one made to the files directly within ten. Autosaves during that minute become one entry.
-- It holds the text of the vault: notes, Bases, canvases and `.txt` files. Pictures, attached files, the trash and Obsidian's settings are left out.
+- It holds the text of the vault: notes, Bases, canvases and `.txt` files. Pictures, attached files, the trash, the recycle bin and Obsidian's settings are left out.
 - It's in `.storage/notes_vault.git` in the config directory, next to the vault rather than in it, so sync clients can't see it. It's part of your backups.
 - **Deleted text stays in the log.** To erase it all, delete that folder; a new log starts with the next change.
 - It doesn't say which person made a change, only what changed and when.

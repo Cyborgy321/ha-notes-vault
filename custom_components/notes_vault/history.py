@@ -26,6 +26,7 @@ _EXCLUDE = """\
 .trash/
 .images/
 .files/
+.unused/
 .obsidian/
 """
 
