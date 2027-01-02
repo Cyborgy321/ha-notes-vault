@@ -240,12 +240,61 @@ const downloadFile = async (hass, name, label) => {
   }
 };
 
+/** Download a picture. Returns whether it went well. */
 const downloadPicture = async (hass, name) => {
   try {
     await download(hass, `${IMAGE_URL}/${name}?download=1`, name);
+    return true;
   } catch (err) {
     toast(`The picture could not be downloaded: ${err.message || err}`);
+    return false;
   }
+};
+
+const VIEWER_STYLE = `
+  dialog { width: 100vw; height: 100vh; max-width: none; max-height: none; box-sizing: border-box; padding: 0; border: none; background: rgba(0, 0, 0, 0.9); }
+  dialog img { width: 100%; height: 100%; object-fit: contain; }
+  dialog div {
+    position: absolute; top: calc(8px + var(--safe-area-inset-top, 0px)); right: calc(8px + var(--safe-area-inset-right, 0px));
+    display: flex; gap: 8px;
+  }
+  dialog button {
+    min-height: 44px; padding: 0 16px; border: none; border-radius: 22px; background: #fff; color: #000; font: inherit; cursor: pointer;
+  }
+`;
+
+/** Show a picture over the whole page, with a button to download it. */
+const showPicture = async (hass, name) => {
+  let url;
+  try {
+    url = await pictureUrl(hass, name);
+  } catch (err) {
+    toast(`The picture could not be shown: ${err.message || err}`);
+    return;
+  }
+  const host = document.createElement("div");
+  host.attachShadow({ mode: "open" }).innerHTML = `
+    <style>${VIEWER_STYLE}</style>
+    <dialog aria-label="Picture">
+      <img alt="">
+      <div><button type="button" class="download">Download</button><button type="button">Close</button></div>
+    </dialog>`;
+  const dialog = host.shadowRoot.querySelector("dialog");
+  dialog.querySelector("img").src = url;
+  const close = () => dialog.close();
+  dialog.addEventListener("close", () => {
+    window.removeEventListener("popstate", close);
+    host.remove();
+  });
+  dialog.addEventListener("click", async (ev) => {
+    // What goes wrong is said on the page below.
+    if (!ev.target.closest(".download") || !(await downloadPicture(hass, name))) close();
+  });
+  // A dialog of Home Assistant's this was opened from would take these for its own.
+  for (const type of ["click", "pointerdown", "keydown"]) host.addEventListener(type, (ev) => ev.stopPropagation());
+  window.addEventListener("popstate", close);
+  document.body.append(host);
+  dialog.showModal();
 };
 
 /** Download a note, a folder with everything in it, or without a path the whole vault. */
@@ -958,6 +1007,14 @@ const decorateMarkdown = (root, { hass, source, missing, onTick, announce }) => 
   const content = root.querySelector("ha-markdown-element");
   for (const img of root.querySelectorAll(`img[src*="${IMAGE_URL}/"]:not([data-np])`)) {
     img.dataset.np = "";
+    img.addEventListener("click", (ev) => {
+      // By touch there's no right-click to save it with. A linked one is a link.
+      if (!matchMedia("(pointer: coarse)").matches || img.closest("a")) return;
+      const name = new URL(img.src).pathname.split("/").pop();
+      if (!PICTURE.test(name)) return;
+      ev.stopPropagation();
+      showPicture(hass, name);
+    });
     const missing = () => {
       const note = document.createElement("em");
       note.textContent = "Picture not found";
@@ -2543,15 +2600,6 @@ const MEDIA_STYLE = `
   @media (pointer: coarse) { .text a { padding: 10px 0; } ha-button { --ha-button-height: 40px; } }
   .actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: auto; padding: 0 8px 8px; }
   .empty { padding: 32px 16px; text-align: center; color: var(--secondary-text-color); }
-  dialog { width: 100vw; height: 100vh; max-width: none; max-height: none; box-sizing: border-box; padding: 0; border: none; background: rgba(0, 0, 0, 0.9); }
-  dialog img { width: 100%; height: 100%; object-fit: contain; }
-  dialog div {
-    position: absolute; top: calc(8px + var(--safe-area-inset-top, 0px)); right: calc(8px + var(--safe-area-inset-right, 0px));
-    display: flex; gap: 8px;
-  }
-  dialog button {
-    min-height: 44px; padding: 0 16px; border: none; border-radius: 22px; background: #fff; color: #000; font: inherit; cursor: pointer;
-  }
 `;
 
 const MEDIA_TABS = { pictures: "Pictures", files: "Files", bin: "Recycle bin" };
@@ -2594,8 +2642,7 @@ class NotesVaultMedia extends HTMLElement {
         <ha-input-search appearance="outlined" placeholder="Search names and notes" with-clear></ha-input-search>
         <label><input type="checkbox"> Only unused</label>
       </div>
-      <div class="body"></div>
-      <dialog aria-label="Picture"></dialog>`;
+      <div class="body"></div>`;
     const search = this.shadowRoot.querySelector("ha-input-search");
     search.addEventListener("input", (ev) => {
       this._query = ev.target.value ?? search.value ?? "";
@@ -2749,25 +2796,9 @@ class NotesVaultMedia extends HTMLElement {
     }
   }
 
-  async _show(name) {
-    const dialog = this.shadowRoot.querySelector("dialog");
-    try {
-      const url = await pictureUrl(this._hass, name);
-      dialog.innerHTML = `<img alt=""><div><button type="button" data-get="${name}">Download</button><button type="button">Close</button></div>`;
-      dialog.querySelector("img").src = url;
-      dialog.showModal();
-    } catch (err) {
-      toast(`The picture could not be shown: ${err.message || err}`);
-    }
-  }
-
   _onClick = (ev) => {
-    const el = ev.composedPath().find((e) => e instanceof Node && this.shadowRoot.contains(e) && (e.localName === "dialog" || Object.keys(e.dataset || {}).some((k) => k !== "key" && k !== "name")));
+    const el = ev.composedPath().find((e) => e instanceof Node && this.shadowRoot.contains(e) && Object.keys(e.dataset || {}).some((k) => k !== "key" && k !== "name"));
     if (!el) return;
-    if (el.localName === "dialog") {
-      el.close();
-      return;
-    }
     const { tab, show, get, note, restore, delete: remove } = el.dataset;
     const asked = this._confirm;
     this._confirm = null;
@@ -2780,7 +2811,7 @@ class NotesVaultMedia extends HTMLElement {
       ev.preventDefault();
       this.dispatchEvent(new CustomEvent("notes-vault-open", { bubbles: true, composed: true, detail: { path: note } }));
     } else if (show) {
-      this._show(show);
+      showPicture(this._hass, show);
     } else if (get) {
       const item = this._items.find((i) => i.name === get);
       if (item.image) downloadPicture(this._hass, get);
