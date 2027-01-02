@@ -9,6 +9,7 @@ from homeassistant.components.http import KEY_HASS, KEY_HASS_USER
 from homeassistant.helpers.http import HomeAssistantView
 
 from .const import IMAGE_URL
+from .files import disposition
 from .manager import loaded_manager
 from .vault import IMAGE_TYPES, VaultError, is_image_name
 
@@ -76,13 +77,14 @@ class NotesVaultImageView(HomeAssistantView):
             path = await hass.async_add_executor_job(manager.vault.image_file, name)
         except VaultError:
             return web.Response(status=HTTPStatus.NOT_FOUND)
-        return web.FileResponse(
-            path,
-            headers={
-                hdrs.CONTENT_TYPE: IMAGE_TYPES[name.rsplit(".", 1)[-1]],
-                # The name holds a hash of the content, so it never changes.
-                hdrs.CACHE_CONTROL: "private, max-age=2592000, immutable",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Security-Policy": "default-src 'none'",
-            },
-        )
+        headers = {
+            hdrs.CONTENT_TYPE: IMAGE_TYPES[name.rsplit(".", 1)[-1]],
+            # The name holds a hash of the content, so it never changes.
+            hdrs.CACHE_CONTROL: "private, max-age=2592000, immutable",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'",
+        }
+        if "download" in request.query:
+            # An app showing this page may only save what it's told to save.
+            headers[hdrs.CONTENT_DISPOSITION] = disposition(name, name)
+        return web.FileResponse(path, headers=headers)

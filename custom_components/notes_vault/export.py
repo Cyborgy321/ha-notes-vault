@@ -15,7 +15,7 @@ from homeassistant.components.http import KEY_HASS, KEY_HASS_USER
 from homeassistant.helpers.http import HomeAssistantView
 
 from .const import EXPORT_URL
-from .files import PIECE, _disposition
+from .files import PIECE, disposition
 from .manager import loaded_manager
 from .vault import (
     MARKDOWN_SUFFIX,
@@ -190,7 +190,7 @@ class NotesVaultExportView(HomeAssistantView):
             hdrs.CONTENT_TYPE: "application/zip"
             if note is None
             else "text/markdown; charset=utf-8",
-            hdrs.CONTENT_DISPOSITION: _disposition(f"notes{suffix}", name),
+            hdrs.CONTENT_DISPOSITION: disposition(f"notes{suffix}", name),
             hdrs.CACHE_CONTROL: "private, no-store",
             "X-Content-Type-Options": "nosniff",
         }

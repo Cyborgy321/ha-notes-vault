@@ -39,6 +39,13 @@ async def test_upload_and_show(
     assert await resp.read() == PNG
     assert resp.headers["Content-Type"] == "image/png"
     assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    assert "Content-Disposition" not in resp.headers
+
+    resp = await client.get(f"{IMAGE_URL}/{name}?download=1")
+    assert await resp.read() == PNG
+    assert resp.headers["Content-Disposition"].startswith(
+        f'attachment; filename="{name}"'
+    )
 
     tree = await manager.async_tree()
     assert not [f for f in tree["folders"] if "images" in f]

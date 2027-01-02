@@ -13,7 +13,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.setup import async_setup_component
 
 from custom_components.notes_vault.const import FILE_URL
-from custom_components.notes_vault.files import _disposition
+from custom_components.notes_vault.files import disposition
 from custom_components.notes_vault.manager import NotesVault
 from custom_components.notes_vault.vault import Incoming, Vault, is_file_name
 
@@ -81,7 +81,7 @@ async def test_attach_and_download(
 )
 def test_download_name(wanted: str, header: str) -> None:
     """Whatever a note calls a file, its kind stays and the header stays whole."""
-    value = _disposition("x-0123456789abcdef.txt", wanted)
+    value = disposition("x-0123456789abcdef.txt", wanted)
     assert value.startswith("attachment; ")
     assert header in value
     assert not {"\r", "\n"} & set(value)

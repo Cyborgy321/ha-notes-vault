@@ -240,6 +240,14 @@ const downloadFile = async (hass, name, label) => {
   }
 };
 
+const downloadPicture = async (hass, name) => {
+  try {
+    await download(hass, `${IMAGE_URL}/${name}?download=1`, name);
+  } catch (err) {
+    toast(`The picture could not be downloaded: ${err.message || err}`);
+  }
+};
+
 /** Download a note, a folder with everything in it, or without a path the whole vault. */
 const exportNotes = async (hass, path = "") => {
   try {
@@ -2537,8 +2545,11 @@ const MEDIA_STYLE = `
   .empty { padding: 32px 16px; text-align: center; color: var(--secondary-text-color); }
   dialog { width: 100vw; height: 100vh; max-width: none; max-height: none; box-sizing: border-box; padding: 0; border: none; background: rgba(0, 0, 0, 0.9); }
   dialog img { width: 100%; height: 100%; object-fit: contain; }
-  dialog button {
+  dialog div {
     position: absolute; top: calc(8px + var(--safe-area-inset-top, 0px)); right: calc(8px + var(--safe-area-inset-right, 0px));
+    display: flex; gap: 8px;
+  }
+  dialog button {
     min-height: 44px; padding: 0 16px; border: none; border-radius: 22px; background: #fff; color: #000; font: inherit; cursor: pointer;
   }
 `;
@@ -2712,11 +2723,14 @@ class NotesVaultMedia extends HTMLElement {
           <span class="sub">${formatSize(item.size)}</span>
           ${where}${when}
         </div>
-        ${
-          item.binned != null
-            ? `<div class="actions"><ha-button size="s" appearance="plain" data-restore="${item.name}" data-key="restore ${item.name}"${this._busy ? " disabled" : ""}>Restore</ha-button>${this._deleteButton(item.name, "Delete", "Delete for good")}</div>`
-            : ""
-        }
+        <div class="actions">
+          <ha-button size="s" appearance="plain" data-get="${item.name}" data-key="download ${item.name}">Download</ha-button>
+          ${
+            item.binned != null
+              ? `<ha-button size="s" appearance="plain" data-restore="${item.name}" data-key="restore ${item.name}"${this._busy ? " disabled" : ""}>Restore</ha-button>${this._deleteButton(item.name, "Delete", "Delete for good")}`
+              : ""
+          }
+        </div>
       </div>`;
   }
 
@@ -2739,7 +2753,7 @@ class NotesVaultMedia extends HTMLElement {
     const dialog = this.shadowRoot.querySelector("dialog");
     try {
       const url = await pictureUrl(this._hass, name);
-      dialog.innerHTML = `<img alt=""><button type="button">Close</button>`;
+      dialog.innerHTML = `<img alt=""><div><button type="button" data-get="${name}">Download</button><button type="button">Close</button></div>`;
       dialog.querySelector("img").src = url;
       dialog.showModal();
     } catch (err) {
@@ -2768,7 +2782,9 @@ class NotesVaultMedia extends HTMLElement {
     } else if (show) {
       this._show(show);
     } else if (get) {
-      downloadFile(this._hass, get, this._title(this._items.find((i) => i.name === get)));
+      const item = this._items.find((i) => i.name === get);
+      if (item.image) downloadPicture(this._hass, get);
+      else downloadFile(this._hass, get, this._title(item));
     } else if (this._busy) {
       return;
     } else if (restore) {

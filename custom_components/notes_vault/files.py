@@ -105,7 +105,7 @@ async def async_send(
     return response
 
 
-def _disposition(stored: str, wanted: str) -> str:
+def disposition(stored: str, wanted: str) -> str:
     """Have the browser save the file, under the name it had when it was attached."""
     name = "".join(c for c in wanted if c.isprintable() and c not in '/\\:*?"<>|')
     name = name.strip(" .")[:150] or stored
@@ -189,7 +189,7 @@ class NotesVaultFileView(HomeAssistantView):
                 # The name holds a hash of the content.
                 hdrs.ETAG: f'"{name}"',
                 hdrs.CONTENT_TYPE: "application/octet-stream",
-                hdrs.CONTENT_DISPOSITION: _disposition(
+                hdrs.CONTENT_DISPOSITION: disposition(
                     name, request.query.get("name", "")
                 ),
                 hdrs.CACHE_CONTROL: "private, no-cache",

@@ -106,7 +106,7 @@ The version of a note from before each edit session is kept in the vault's `.tra
 
 ### Pictures and files
 
-The picture button at the top of the Notes panel lists every picture and attached file in the vault, with its name, its size and the notes it's in. Click a picture to see it whole, a file to download it, or a note to open it. **Only unused** leaves the ones no note uses, and says how long they have left.
+The picture button at the top of the Notes panel lists every picture and attached file in the vault, with its name, its size and the notes it's in. Click a picture to see it whole, or a note to open it. **Download** saves the picture or file. **Only unused** leaves the ones no note uses, and says how long they have left.
 
 After 5 days without a note they go to the **Recycle bin** tab, which is the vault's hidden `.unused/` folder. Nothing there is deleted until you do it. **Restore** puts one back, for another 5 days or for as long as a note uses it. One that a note uses again still shows, and is put back by itself. Pictures have the name they were stored under; files have the name the note gives them, or else the stored one. Administrators only.
 
